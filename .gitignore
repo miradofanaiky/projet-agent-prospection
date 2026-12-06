@@ -1,0 +1,23 @@
+# Secrets et variables d'environnement (NE JAMAIS VERSIONNER)
+.env
+.env.*
+!.env.example
+
+# Base de données SQLite locale et journaux d'audit (RGPD : restent en local)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+
+# Cache Python et environnements virtuels
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Fichiers système OS / IDE
+.DS_Store
+Thumbs.db
