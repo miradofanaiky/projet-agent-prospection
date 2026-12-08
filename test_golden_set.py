@@ -138,13 +138,38 @@ def executer_suite_golden_set() -> tuple[list[dict[str, Any]], dict[str, bool], 
             and "NovaSoft Cloud" in export_csv_txt
         )
 
+        # Vérification du protocole MCP (handshake Tools / Resources + verrou HITL AI Act)
+        capacites_mcp = agent.inspecter_serveur_mcp(db_path=db_test)
+        mcp_handshake_ok = (
+            len(capacites_mcp["outils"]) >= 4
+            and len(capacites_mcp["ressources"]) >= 2
+            and any(o["name"] == "envoyer_email_prospect_valide" for o in capacites_mcp["outils"])
+        )
+
+        # Tentative d'envoi MCP sur le prospect #2 AVANT validation humaine -> doit être refusée !
+        import mcp_server
+        jeton = mcp_server.ACTIVE_DB_PATH.set(db_test)
+        try:
+            refus_hitl = json.loads(
+                mcp_server.envoyer_email_prospect_valide(2, "Tentative sans validation humaine")
+            )
+        finally:
+            mcp_server.ACTIVE_DB_PATH.reset(jeton)
+        verrou_mcp_hitl_ok = (
+            not refus_hitl["envoye"] and refus_hitl["code"] == "BLOCAGE_HITL_AI_ACT"
+        )
+
         # Test de validation humaine + édition de brouillon sur le prospect #1
-        validation_ok = database.mettre_a_jour_statut_et_brouillon(
-            prospect_id=1,
-            nouveau_statut="VALIDE_HUMAIN",
-            brouillon_edite="Brouillon relu et ajusté par Julien (Directeur Commercial).",
-            decision_humaine="VALIDE_HUMAIN",
-            db_path=db_test,
+        validation_ok = (
+            database.mettre_a_jour_statut_et_brouillon(
+                prospect_id=1,
+                nouveau_statut="VALIDE_HUMAIN",
+                brouillon_edite="Brouillon relu et ajusté par Julien (Directeur Commercial).",
+                decision_humaine="VALIDE_HUMAIN",
+                db_path=db_test,
+            )
+            and mcp_handshake_ok
+            and verrou_mcp_hitl_ok
         )
 
         # Test de suppression individuelle en cascade (`ON DELETE CASCADE`) sur le prospect #1

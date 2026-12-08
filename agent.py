@@ -1,49 +1,44 @@
 """
-Agent IA de prospection commerciale B2B avec Function Calling et garde-fous anti-hallucination.
+Client MCP & Orchestrateur IA Gemini v2 (`google-genai` + SDK officiel `mcp`).
 
-Note d'architecture SDK Gemini (2026) :
-- Conformément aux recommandations officielles du SDK `google-genai` (>= 2.25.0, API Interactions),
-  le modèle déprécié `gemini-2.5-flash` demandé dans l'énoncé initial est substitué par le modèle
-  courant `gemini-3.8-flash`.
-- Sur la génération Gemini 3.8+, le paramètre historique `temperature=0.1` est déprécié côté API :
-  la fidélité factuelle est assurée par `thinking_level="low"`, le forçage d'appel d'outils
-  (`tool_choice="any"` tant que les 2 outils SQLite n'ont pas été consultés) et le mode sans
-  conservation serveur (`store=False` — Zero Data Retention pour la conformité RGPD).
-
-# JOURNALISATION LOCALE UNIQUEMENT :
-# Les traces écrites dans `audit_agent.log` servent exclusivement à l'audit interne de conformité,
-# au contrôle humain et à la vérification anti-hallucination. Elles ne sont jamais transmises
-# à des tiers ni utilisées pour l'entraînement ou le réentraînement de modèles externes.
+Architecture v2 :
+- `agent.py` n'accède plus directement aux fonctions métier en dur : il ouvre une session
+  **Client MCP officielle (`mcp.Client`)** vers `mcp_server.py` (en mémoire ou via URL HTTP
+  distante `MCP_SERVER_URL`), découvre dynamiquement les outils (`list_tools()`) et exécute
+  chaque appel via le protocole JSON-RPC MCP (`call_tool()`).
+- Moindre privilège (AI Act) : lors de la phase de rédaction, seuls les outils MCP de lecture
+  (`lire_fiche_prospect` et `consulter_offre_pme`) sont exposés au modèle Gemini. L'outil MCP
+  `envoyer_email_prospect_valide` n'est appelé qu'après clic explicite de validation humaine.
+- Journalisation hybride : chaque trace d'audit est persistée dans PostgreSQL (`journal_audit_mcp`,
+  résistant aux redémarrages d'un serveur en ligne) ainsi que dans `audit_agent.log` en local.
 """
 
 from __future__ import annotations
 
-import contextvars
-from email.message import EmailMessage
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import os
-import re
-import smtplib
-import ssl
-import urllib.parse
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Coroutine, TypeVar
 
 from dotenv import load_dotenv
 from google import genai
+from mcp import Client
 
 import database
+import mcp_server
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 AUDIT_LOG_PATH = BASE_DIR / "audit_agent.log"
 
-# Substitution documentée : `gemini-2.5-flash` (legacy/déprécié) -> `gemini-3.8-flash` (modèle principal)
-# avec repli automatique haute disponibilité vers `gemini-3.5-flash-lite` en cas de pic de charge HTTP 503/429.
 MODELE_GEMINI = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 MODELE_REPLI_GEMINI = "gemini-3.5-flash-lite"
 _DERNIER_MODELE_DISPONIBLE: str | None = None
+
+OUTILS_MCP_REDACTION = {"lire_fiche_prospect", "consulter_offre_pme"}
 
 VALEURS_CLES_FACTICES = {
     "",
@@ -54,41 +49,20 @@ VALEURS_CLES_FACTICES = {
     "remplacer_par_votre_cle",
 }
 
-ACTUALITES_VIDES_CONNUES = {
-    "",
-    "aucune",
-    "aucune actualite",
-    "aucune actualite recente",
-    "aucune actualite recente connue",
-    "inconnue",
-    "non renseignee",
-    "non disponible",
-    "n/a",
-    "na",
-    "ras",
-    "-",
-}
-
-# Variable de contexte permettant d'orienter les outils vers une BDD de test isolée si besoin
-_ACTIVE_DB_PATH: contextvars.ContextVar[Path | str] = contextvars.ContextVar(
-    "_ACTIVE_DB_PATH", default=database.DEFAULT_DB_PATH
-)
-
 ENTETE_AUDIT_LOG = (
     "# ============================================================================\n"
-    "# JOURNAL D'AUDIT LOCAL DE L'AGENT IA (audit_agent.log)\n"
-    "# Finalité stricte : audit local de traçabilité, contrôle humain et prévention\n"
-    "# des hallucinations factuelles. Ces traces restent hébergées localement et ne\n"
-    "# servent JAMAIS à l'entraînement de modèles d'IA externes.\n"
+    "# JOURNAL D'AUDIT MCP & IA (audit_agent.log + table PostgreSQL journal_audit_mcp)\n"
+    "# Finalité stricte : audit de traçabilité MCP, contrôle humain et prévention\n"
+    "# des hallucinations factuelles. Jamais utilisé pour un entraînement externe.\n"
     "# ============================================================================\n\n"
 )
 
-SYSTEM_INSTRUCTION = """Tu es un assistant d'aide à la rédaction commerciale B2B opérant en mode "revue / vérification factuelle" (lint) pour le directeur commercial d'une PME française de conseil digital.
+SYSTEM_INSTRUCTION = """Tu es un assistant d'aide à la rédaction commerciale B2B opérant en mode "revue / vérification factuelle" (lint) pour le directeur commercial d'une PME française de conseil digital, connecté à un serveur Model Context Protocol (MCP).
 
 RÈGLES IMPÉRATIVES D'EXÉCUTION ET D'ANTI-HALLUCINATION :
-1. Appel obligatoire des outils : avant toute rédaction, tu DOIS appeler successivement `lire_fiche_prospect` puis `consulter_offre_pme` afin de fonder ton texte exclusivement sur la base SQLite vérifiée.
-2. Concision et ton sobre : rédige un brouillon d'e-mail professionnel en français simple, courtois, sans jargon agressif ni promesse commerciale exagérée, d'une longueur stricte de 3 à 4 phrases maximum dans le corps du message (hors formule d'appel et signature).
-3. Interdiction absolue d'halluciner : n'invente JAMAIS de chiffres, de pourcentages, de délais, de noms de clients références, d'actualités ou de fonctionnalités techniques qui ne figurent pas explicitement dans le retour des deux outils.
+1. Appel obligatoire des outils MCP : avant toute rédaction, tu DOIS appeler successivement les outils MCP `lire_fiche_prospect` puis `consulter_offre_pme` afin de fonder ton texte exclusivement sur la base de données vérifiée.
+2. Concision et ton sobre : rédige un brouillon d'e-mail professionnel en français simple, courtois, sans jargon agressif ni promesse commerciale exagérée, d'une longueur stricte de 3 à 4 phrases maximum dans le corps du message (hors formule d'appel et signature). Commence par une ligne `Objet : ...`.
+3. Interdiction absolue d'halluciner : n'invente JAMAIS de chiffres, de pourcentages, de délais, de noms de clients références, d'actualités ou de fonctionnalités techniques qui ne figurent pas explicitement dans le retour des deux outils MCP.
 4. Gestion des actualités absentes ou vagues : si le champ `actualite_exploitable` retourné par `lire_fiche_prospect` vaut `false` (par exemple "Aucune actualité récente connue"), tu DOIS afficher en toute première ligne un encart d'alerte destiné au directeur commercial commençant exactement par `[SIGNALEMENT REVUE : ...]` pour signaler l'absence d'actualité vérifiable, puis proposer une prise de contact sobre fondée uniquement sur le poste, l'entreprise et l'offre interne, sans inventer d'événement.
 5. Gestion d'un secteur non référencé : si `correspondance_exacte` retourné par `consulter_offre_pme` vaut `false`, appuie-toi uniquement sur l'Offre Générale retournée sans prétendre disposer d'une offre spécialisée pour ce secteur.
 6. Bloc final obligatoire : termine systématiquement ta réponse par ce bloc exact :
@@ -98,50 +72,23 @@ SOURCES VÉRIFIABLES :
 (2) Document interne PME utilisé : <nom_offre> (<document_source>)
 """
 
-TOOLS_DECLARATIONS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "name": "lire_fiche_prospect",
-        "description": (
-            "Retourne les données structurées minimales d'un prospect B2B depuis la base "
-            "SQLite locale (sans exposer son adresse e-mail au modèle externe)."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "prospect_id": {
-                    "type": "integer",
-                    "description": "Identifiant numérique unique du prospect dans la table SQLite prospects.",
-                }
-            },
-            "required": ["prospect_id"],
-        },
-    },
-    {
-        "type": "function",
-        "name": "consulter_offre_pme",
-        "description": (
-            "Interroge la table base_connaissances de la PME pour retourner l'offre adaptée "
-            "au secteur d'activité demandé (ou l'Offre Générale si le secteur n'est pas "
-            "référencé) ainsi que la référence exacte du document source interne."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "secteur": {
-                    "type": "string",
-                    "description": "Secteur d'activité du prospect tel que lu dans sa fiche.",
-                }
-            },
-            "required": ["secteur"],
-        },
-    },
-]
+T = TypeVar("T")
+
+# Réexport des utilitaires de préparation d'e-mails pour compatibilité avec `app.py`
+preparer_email_propre = mcp_server.preparer_email_propre
+construire_liens_messagerie = mcp_server.construire_liens_messagerie
+recuperer_configuration_smtp = mcp_server.recuperer_configuration_envoi
+
+
+def smtp_est_configure() -> bool:
+    """Indique si un canal d'envoi réel (Gmail App Password ou API Brevo) est actif."""
+    return bool(mcp_server.recuperer_configuration_envoi()["actif"])
 
 
 def recuperer_cle_api() -> str:
-    """Charge `.env` et retourne la clé `GEMINI_API_KEY` nettoyée (ou chaîne vide)."""
-    load_dotenv(dotenv_path=ENV_PATH, override=True)
+    """Charge l'environnement et retourne `GEMINI_API_KEY` nettoyée (ou chaîne vide)."""
+    if ENV_PATH.exists():
+        load_dotenv(dotenv_path=ENV_PATH, override=False)
     cle = (os.getenv("GEMINI_API_KEY") or "").strip()
     if cle.lower() in VALEURS_CLES_FACTICES:
         return ""
@@ -149,105 +96,125 @@ def recuperer_cle_api() -> str:
 
 
 def est_mode_demo() -> bool:
-    """Indique si l'agent fonctionne en mode démonstration local (sans clé API active)."""
+    """Indique si l'agent fonctionne en mode démonstration sans clé API Gemini."""
     return recuperer_cle_api() == ""
 
 
-def _actualite_est_exploitable(actualite: str) -> bool:
-    """Vérifie si l'actualité du prospect contient un fait exploitable ou si elle est vide/vague."""
-    norm = database._normaliser_texte(actualite or "")
-    if norm in ACTUALITES_VIDES_CONNUES:
-        return False
-    if norm.startswith("aucune actualite") or norm.startswith("pas d'actualite"):
-        return False
-    return len(norm) >= 15
+def _cible_serveur_mcp() -> Any:
+    """Retourne l'URL du serveur MCP distant si définie, sinon l'instance `MCPServer` officielle."""
+    url_distante = (os.getenv("MCP_SERVER_URL") or "").strip()
+    return url_distante if url_distante else mcp_server.mcp_pme
 
 
-# ============================================================================
-# LES 2 OUTILS PYTHON EXPOSÉS AU MODÈLE GEMINI (FUNCTION CALLING)
-# ============================================================================
+def _executer_async(coro: Coroutine[Any, Any, T]) -> T:
+    """Exécute proprement une coroutine MCP depuis un thread synchrone (ex. Streamlit)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
-def consulter_offre_pme(secteur: str) -> str:
-    """
-    Outil 1 exposé au modèle : interroge `base_connaissances` pour retourner l'offre
-    adaptée au secteur (ou l'Offre Générale si le secteur est absent) et son document source.
-    """
-    db_path = _ACTIVE_DB_PATH.get()
-    offre = database.trouver_offre_par_secteur(secteur, db_path=db_path)
-    correspondance_exacte = bool(offre.get("correspondance_exacte", False))
+def _convertir_outil_mcp_pour_gemini(outil_mcp: Any) -> dict[str, Any]:
+    """Convertit dynamiquement un objet `mcp.Tool` découvert via MCP en déclaration Gemini."""
+    schema_brut = dict(outil_mcp.input_schema or {})
+    proprietes_propres: dict[str, Any] = {}
+    for nom_prop, details_prop in (schema_brut.get("properties") or {}).items():
+        entree: dict[str, Any] = {"type": details_prop.get("type", "string")}
+        if "description" in details_prop:
+            entree["description"] = details_prop["description"]
+        proprietes_propres[nom_prop] = entree
 
-    reponse = {
-        "offre_id": offre.get("id"),
-        "secteur_demande": secteur,
-        "secteur_cible_retenu": offre.get("secteur_cible"),
-        "correspondance_exacte": correspondance_exacte,
-        "nom_offre": offre.get("nom_offre"),
-        "argumentaire": offre.get("argumentaire"),
-        "document_source": offre.get("document_source"),
-        "directive_revue": (
-            "Offre sectorielle trouvée dans le catalogue interne."
-            if correspondance_exacte
-            else (
-                "Secteur non référencé dans le catalogue spécialisé : basculement automatique "
-                "sur l'Offre Générale. Ne revendiquer aucune expertise spécifique sur ce secteur."
-            )
-        ),
+    return {
+        "type": "function",
+        "name": outil_mcp.name,
+        "description": outil_mcp.description or f"Outil MCP {outil_mcp.name}",
+        "parameters": {
+            "type": "object",
+            "properties": proprietes_propres,
+            "required": list(schema_brut.get("required") or []),
+        },
     }
-    return json.dumps(reponse, ensure_ascii=False)
 
 
-def lire_fiche_prospect(prospect_id: int) -> str:
-    """
-    Outil 2 exposé au modèle : retourne les données structurées minimales du prospect
-    depuis SQLite (minimisation RGPD : l'adresse e-mail reste stockée localement).
-    """
-    db_path = _ACTIVE_DB_PATH.get()
-    prospect = database.obtenir_prospect(int(prospect_id), db_path=db_path)
-    if not prospect:
-        return json.dumps(
-            {"erreur": f"Aucun prospect trouvé pour l'identifiant {prospect_id}."},
-            ensure_ascii=False,
-        )
-
-    actualite = prospect.get("actualite_source", "")
-    exploitable = _actualite_est_exploitable(actualite)
-
-    fiche_minimisee = {
-        "prospect_id": prospect["id"],
-        "nom": prospect["nom"],
-        "poste": prospect["poste"],
-        "entreprise": prospect["entreprise"],
-        "secteur": prospect["secteur"],
-        "actualite_source": actualite,
-        "url_source": prospect["url_source"],
-        "actualite_exploitable": exploitable,
-        "directive_revue": (
-            "Actualité vérifiable disponible : vous pouvez y faire référence sobrement."
-            if exploitable
-            else (
-                "ALERTE ANTI-HALLUCINATION : Aucune actualité récente précise n'est connue "
-                "pour ce prospect. Vous devez impérativement le signaler au cadre commercial "
-                "via [SIGNALEMENT REVUE : ...] sans inventer d'actualité."
-            )
-        ),
-    }
-    return json.dumps(fiche_minimisee, ensure_ascii=False)
+def _extraire_texte_resultat_mcp(resultat_mcp: Any) -> str:
+    """Extrait la charge textuelle retournée par `mcp_client.call_tool(...)`."""
+    morceaux = []
+    for bloc in getattr(resultat_mcp, "content", []) or []:
+        texte = getattr(bloc, "text", None)
+        if texte is not None:
+            morceaux.append(texte)
+    return "\n".join(morceaux).strip()
 
 
 # ============================================================================
-# JOURNALISATION D'AUDIT LOCALE ET FORMATAGE DES SOURCES
+# INSPECTION DYNAMIQUE DU SERVEUR MCP (POUR L'ONGLET ARCHITECTURE & AUDIT)
+# ============================================================================
+
+
+async def _inspecter_serveur_mcp_async(db_path: Path | str | None = None) -> dict[str, Any]:
+    jeton = mcp_server.ACTIVE_DB_PATH.set(db_path)
+    try:
+        async with Client(_cible_serveur_mcp()) as client_mcp:
+            res_outils = await client_mcp.list_tools()
+            res_ressources = await client_mcp.list_resources()
+            res_prompts = await client_mcp.list_prompts()
+            info_srv = client_mcp.server_info
+
+            return {
+                "serveur_nom": getattr(info_srv, "name", "pme-prospection-b2b-mcp"),
+                "serveur_version": getattr(info_srv, "version", "2.0.0"),
+                "protocole": client_mcp.protocol_version or "MCP 2025+",
+                "mode_transport": (
+                    f"Streamable HTTP ({os.getenv('MCP_SERVER_URL')})"
+                    if os.getenv("MCP_SERVER_URL")
+                    else "Session MCP JSON-RPC intégrée (In-Memory Transport)"
+                ),
+                "outils": [
+                    {
+                        "name": t.name,
+                        "description": (t.description or "").strip(),
+                        "input_schema": t.input_schema,
+                    }
+                    for t in res_outils.tools
+                ],
+                "ressources": [
+                    {
+                        "uri": str(r.uri),
+                        "name": r.name,
+                        "description": (r.description or "").strip(),
+                    }
+                    for r in res_ressources.resources
+                ],
+                "prompts": [
+                    {
+                        "name": p.name,
+                        "description": (p.description or "").strip(),
+                    }
+                    for p in res_prompts.prompts
+                ],
+            }
+    finally:
+        mcp_server.ACTIVE_DB_PATH.reset(jeton)
+
+
+def inspecter_serveur_mcp(db_path: Path | str | None = None) -> dict[str, Any]:
+    """Interroge en direct le serveur MCP via `mcp.Client` et retourne ses capacités."""
+    return _executer_async(_inspecter_serveur_mcp_async(db_path=db_path))
+
+
+# ============================================================================
+# JOURNALISATION HYBRIDE (BASE DE DONNÉES CLOUD + FICHIER LOCAL)
 # ============================================================================
 
 
 def _construire_bloc_sources(fiche: dict[str, Any], offre: dict[str, Any]) -> str:
-    """Construit le bloc normalisé listant la source externe et le document interne PME."""
     actualite = fiche.get("actualite_source") or "Aucune actualité récente connue"
     url_ext = fiche.get("url_source") or "URL non renseignée"
     nom_offre = offre.get("nom_offre") or "Offre interne"
     doc_interne = offre.get("document_source") or "Document non spécifié"
     mode_repli = "" if offre.get("correspondance_exacte", True) else " [Repli Offre Générale]"
-
     return (
         f"(1) Source externe exacte : {actualite} — {url_ext}\n"
         f"(2) Document interne PME utilisé : {nom_offre}{mode_repli} ({doc_interne})"
@@ -255,69 +222,85 @@ def _construire_bloc_sources(fiche: dict[str, Any], offre: dict[str, Any]) -> st
 
 
 def _garantir_bloc_sources_dans_brouillon(brouillon: str, bloc_sources: str) -> str:
-    """S'assure que chaque sortie se termine bien par le bloc structuré des 2 sources."""
     texte = (brouillon or "").strip()
     if "SOURCES VÉRIFIABLES" in texte and "(1)" in texte and "(2)" in texte:
         return texte
     return f"{texte}\n\n---\nSOURCES VÉRIFIABLES :\n{bloc_sources}"
 
 
-def _journaliser_appel_local(
+def _journaliser_appel_hybride(
     prospect_id: int,
     mode_execution: str,
     outils_appeles: list[str],
     sources_citees: str,
     brouillon: str,
+    db_path: Path | str | None = None,
     log_path: Path = AUDIT_LOG_PATH,
 ) -> None:
-    """
-    Écrit une trace horodatée dans `audit_agent.log`.
-    Important (RGPD / AI Act) : ces logs servent uniquement à l'audit local et à
-    l'anti-hallucination ; ils ne sont jamais transmis pour un entraînement externe.
-    """
-    if not log_path.exists():
-        log_path.write_text(ENTETE_AUDIT_LOG, encoding="utf-8")
-
-    horodatage = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    entree = (
-        f"[{horodatage}] PROSPECT_ID={prospect_id} | MODE={mode_execution}\n"
-        f"  OUTILS_APPELES : {', '.join(outils_appeles)}\n"
-        f"  SOURCES_CITEES :\n"
-        + "\n".join(f"    {ligne}" for ligne in sources_citees.splitlines())
-        + "\n  BROUILLON_GENERE :\n"
-        + "\n".join(f"    {ligne}" for ligne in brouillon.splitlines())
-        + "\n"
-        + ("-" * 76)
-        + "\n"
+    """Enregistre la trace à la fois dans `journal_audit_mcp` (PostgreSQL/SQLite) et `audit_agent.log`."""
+    outils_txt = ", ".join(outils_appeles)
+    details_bdd = f"MODE={mode_execution}\nSOURCES:\n{sources_citees}\n\nBROUILLON:\n{brouillon}"
+    database.enregistrer_trace_audit(
+        action=f"GENERATION_MCP ({mode_execution})",
+        outils_mcp=outils_txt,
+        details=details_bdd,
+        prospect_id=int(prospect_id),
+        db_path=db_path,
     )
-    with log_path.open("a", encoding="utf-8") as fichier_log:
-        fichier_log.write(entree)
 
-
-def lire_derniers_logs(nb_lignes: int = 80, log_path: Path = AUDIT_LOG_PATH) -> str:
-    """Retourne les dernières lignes du fichier `audit_agent.log` pour l'onglet Conformité."""
-    if not log_path.exists():
-        return (
-            "Aucune trace d'audit enregistrée pour le moment. "
-            "Lancez l'agent IA sur une fiche prospect pour alimenter `audit_agent.log`."
+    try:
+        if not log_path.exists():
+            log_path.write_text(ENTETE_AUDIT_LOG, encoding="utf-8")
+        horodatage = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        entree = (
+            f"[{horodatage}] PROSPECT_ID={prospect_id} | MODE={mode_execution}\n"
+            f"  OUTILS_MCP_APPELES : {outils_txt}\n"
+            f"  SOURCES_CITEES :\n"
+            + "\n".join(f"    {l}" for l in sources_citees.splitlines())
+            + "\n  BROUILLON_GENERE :\n"
+            + "\n".join(f"    {l}" for l in brouillon.splitlines())
+            + "\n"
+            + ("-" * 76)
+            + "\n"
         )
-    lignes = log_path.read_text(encoding="utf-8").splitlines()
-    extrait = lignes[-max(10, nb_lignes) :]
-    return "\n".join(extrait)
+        with log_path.open("a", encoding="utf-8") as f_log:
+            f_log.write(entree)
+    except OSError:
+        # Sur un conteneur Cloud en lecture seule, la trace PostgreSQL suffit pleinement
+        pass
+
+
+def lire_derniers_logs(
+    nb_entrees: int = 25,
+    db_path: Path | str | None = None,
+) -> str:
+    """Formate les traces d'audit persistées en base de données (PostgreSQL Cloud / SQLite)."""
+    traces = database.lister_traces_audit(limite=nb_entrees, db_path=db_path)
+    if not traces:
+        return (
+            "Aucune trace d'audit MCP enregistrée en base pour le moment. "
+            "Lancez l'agent IA sur une fiche prospect pour alimenter le journal."
+        )
+    blocs = [ENTETE_AUDIT_LOG.strip()]
+    for t in traces:
+        blocs.append(
+            f"[{t['horodatage']}] TRACE_ID=#{t['id']} | PROSPECT_ID={t['prospect_id']} | ACTION={t['action']}\n"
+            f"  OUTILS_MCP : {t['outils_mcp']}\n"
+            + "\n".join(f"  {l}" for l in (t["details"] or "").splitlines())
+            + "\n"
+            + ("-" * 76)
+        )
+    return "\n".join(blocs)
 
 
 # ============================================================================
-# MODE DÉMONSTRATION LOCAL (FALLBACK SANS CLÉ API)
+# MODE DÉMONSTRATION VIA MCP (FALLBACK SI GEMINI_API_KEY ABSENTE)
 # ============================================================================
 
 
 def _generer_brouillon_mode_demo(
     fiche: dict[str, Any], offre: dict[str, Any], bloc_sources: str
 ) -> str:
-    """
-    Simule un brouillon sourcé de 3 à 4 phrases en s'appuyant exclusivement sur les
-    résultats réels des deux fonctions SQLite (`lire_fiche_prospect` et `consulter_offre_pme`).
-    """
     nom = fiche["nom"]
     poste = fiche["poste"]
     entreprise = fiche["entreprise"]
@@ -363,7 +346,7 @@ def _generer_brouillon_mode_demo(
         "prochaine afin d'évaluer si cette démarche répond à vos priorités actuelles ?"
     )
 
-    corps = (
+    return (
         f"{entete_alerte}"
         f"Objet : Échange autour de vos enjeux — {entreprise}\n\n"
         f"Bonjour {nom},\n\n"
@@ -374,236 +357,276 @@ def _generer_brouillon_mode_demo(
         f"SOURCES VÉRIFIABLES :\n"
         f"{bloc_sources}"
     )
-    return corps
 
 
 # ============================================================================
-# ORCHESTRATION PRINCIPALE DE L'AGENT IA (API GEMINI + FALLBACK DÉMO)
+# GÉNÉRATION DE BROUILLON VIA PROTOCOLE MCP + GOOGLE GEMINI
 # ============================================================================
 
 
-def generer_brouillon_prospect(
+async def _generer_brouillon_mcp_async(
     prospect_id: int,
-    db_path: Path | str = database.DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
     log_path: Path = AUDIT_LOG_PATH,
     forcer_mode_demo: bool = False,
 ) -> dict[str, Any]:
-    """
-    Exécute l'agent IA pour un prospect donné, journalise l'opération dans `audit_agent.log`,
-    sauvegarde le résultat dans `journal_generations` et retourne les métadonnées complètes.
-    """
-    jeton_ctx = _ACTIVE_DB_PATH.set(db_path)
+    global _DERNIER_MODELE_DISPONIBLE
+    jeton = mcp_server.ACTIVE_DB_PATH.set(db_path)
     try:
         prospect_verif = database.obtenir_prospect(prospect_id, db_path=db_path)
         if not prospect_verif:
-            raise ValueError(f"Le prospect ID={prospect_id} est introuvable dans SQLite.")
+            raise ValueError(f"Le prospect ID={prospect_id} est introuvable en base.")
 
         cle_api = "" if forcer_mode_demo else recuperer_cle_api()
         outils_traces: list[str] = []
 
-        # Cas 1 : Mode Démonstration Local (absence de GEMINI_API_KEY dans .env)
-        if not cle_api:
-            retour_fiche_json = lire_fiche_prospect(prospect_id=int(prospect_id))
-            outils_traces.append(f"lire_fiche_prospect(prospect_id={int(prospect_id)})")
-            fiche_dict = json.loads(retour_fiche_json)
-
-            secteur_prospect = fiche_dict.get("secteur", "")
-            retour_offre_json = consulter_offre_pme(secteur=secteur_prospect)
-            outils_traces.append(f"consulter_offre_pme(secteur='{secteur_prospect}')")
-            offre_dict = json.loads(retour_offre_json)
-
-            bloc_sources = _construire_bloc_sources(fiche_dict, offre_dict)
-            brouillon_final = _generer_brouillon_mode_demo(
-                fiche_dict, offre_dict, bloc_sources
-            )
-            mode_exec = "DEMO_LOCAL_SANS_CLE"
-            avertissement = (
-                "Mode démonstration actif (`GEMINI_API_KEY` absente ou non configurée dans `.env`). "
-                "Les outils SQLite `lire_fiche_prospect` et `consulter_offre_pme` ont été "
-                "réellement exécutés en local pour produire ce brouillon sourcé."
-            )
-
-        # Cas 2 : Exécution réelle via le SDK officiel `google-genai` (Function Calling)
-        else:
-            client_sonde = genai.Client(
-                api_key=cle_api,
-                http_options={"retry_options": {"attempts": 1}},
-            )
-            client_execution = genai.Client(
-                api_key=cle_api,
-                http_options={"retry_options": {"attempts": 3}},
-            )
-            fonctions_disponibles = {
-                "lire_fiche_prospect": lambda prospect_id: lire_fiche_prospect(
-                    prospect_id=int(prospect_id)
-                ),
-                "consulter_offre_pme": lambda secteur: consulter_offre_pme(
-                    secteur=str(secteur)
-                ),
-            }
-
-            fiche_dict: dict[str, Any] = {}
-            offre_dict: dict[str, Any] = {}
-            noms_appeles: set[str] = set()
-
-            prompt_utilisateur = (
-                f"Prépare un brouillon d'e-mail de prospection B2B sourcé et conforme aux "
-                f"règles de revue factuelle pour le prospect ayant l'identifiant "
-                f"prospect_id={int(prospect_id)}."
-            )
-            historique: list[dict[str, Any]] = [
-                {
-                    "type": "user_input",
-                    "content": [{"type": "text", "text": prompt_utilisateur}],
-                }
+        # Connexion officielle au Serveur MCP via `mcp.Client`
+        async with Client(_cible_serveur_mcp()) as client_mcp:
+            catalogue_mcp = await client_mcp.list_tools()
+            declarations_gemini = [
+                _convertir_outil_mcp_pour_gemini(t)
+                for t in catalogue_mcp.tools
+                if t.name in OUTILS_MCP_REDACTION
             ]
 
-            global _DERNIER_MODELE_DISPONIBLE
-            modele_actif = _DERNIER_MODELE_DISPONIBLE or MODELE_GEMINI
-            interaction_finale = None
-            for numero_tour in range(6):
-                # Force l'appel d'outils tant que les 2 sources SQLite n'ont pas été lues
-                choix_outil = (
-                    "any"
-                    if len(noms_appeles) < 2
-                    else "auto"
+            # Cas 1 : Mode Démonstration sans clé Gemini (passe quand même par le serveur MCP !)
+            if not cle_api:
+                res_f = await client_mcp.call_tool(
+                    "lire_fiche_prospect", {"prospect_id": int(prospect_id)}
+                )
+                outils_traces.append(f"mcp://lire_fiche_prospect(prospect_id={int(prospect_id)})")
+                fiche_dict = json.loads(_extraire_texte_resultat_mcp(res_f))
+
+                secteur_p = fiche_dict.get("secteur", "")
+                res_o = await client_mcp.call_tool(
+                    "consulter_offre_pme", {"secteur": secteur_p}
+                )
+                outils_traces.append(f"mcp://consulter_offre_pme(secteur='{secteur_p}')")
+                offre_dict = json.loads(_extraire_texte_resultat_mcp(res_o))
+
+                bloc_sources = _construire_bloc_sources(fiche_dict, offre_dict)
+                brouillon_final = _generer_brouillon_mode_demo(
+                    fiche_dict, offre_dict, bloc_sources
+                )
+                mode_exec = "DEMO_VIA_MCP_SANS_CLE"
+                avertissement = (
+                    "Mode démonstration actif (`GEMINI_API_KEY` absente). Les outils ont été "
+                    "exécutés via le Serveur MCP officiel."
                 )
 
-                # Au 1er tour, sonde rapide sur `gemini-3.8-flash` puis bascule immédiate sur
-                # `gemini-3.5-flash-lite` si le serveur signale une surcharge temporaire (503/429).
-                # Le modèle retenu est mémorisé pour éviter toute latence sur les clics suivants.
-                if numero_tour == 0 and modele_actif != MODELE_REPLI_GEMINI:
-                    try:
-                        interaction = client_sonde.interactions.create(
-                            model=modele_actif,
-                            store=False,  # RGPD : aucune conservation serveur des interactions
-                            system_instruction=SYSTEM_INSTRUCTION,
-                            input=historique,
-                            tools=TOOLS_DECLARATIONS,
-                            generation_config={
-                                "thinking_level": "low",
-                                "tool_choice": choix_outil,
-                            },
-                            timeout=20.0,
-                        )
-                        _DERNIER_MODELE_DISPONIBLE = modele_actif
-                    except Exception as err_api:
-                        msg_err = str(err_api).lower()
-                        if any(
-                            code in msg_err
-                            for code in ("503", "429", "unavailable", "high demand", "overloaded")
-                        ):
-                            modele_actif = MODELE_REPLI_GEMINI
-                            _DERNIER_MODELE_DISPONIBLE = MODELE_REPLI_GEMINI
+            # Cas 2 : Exécution réelle Gemini + Serveur MCP
+            else:
+                client_sonde = genai.Client(
+                    api_key=cle_api,
+                    http_options={"retry_options": {"attempts": 1}},
+                )
+                client_execution = genai.Client(
+                    api_key=cle_api,
+                    http_options={
+                        "retry_options": {
+                            "attempts": 2,
+                            "initial_delay": 0.5,
+                            "max_delay": 2.0,
+                        }
+                    },
+                )
+
+                fiche_dict = {}
+                offre_dict = {}
+                noms_appeles: set[str] = set()
+
+                prompt_utilisateur = (
+                    f"Prépare un brouillon d'e-mail de prospection B2B sourcé et conforme aux "
+                    f"règles de revue factuelle pour le prospect ayant l'identifiant "
+                    f"prospect_id={int(prospect_id)}."
+                )
+                historique: list[dict[str, Any]] = [
+                    {
+                        "type": "user_input",
+                        "content": [{"type": "text", "text": prompt_utilisateur}],
+                    }
+                ]
+
+                modele_actif = _DERNIER_MODELE_DISPONIBLE or MODELE_GEMINI
+                interaction_finale = None
+                surcharge_api_503 = False
+
+                try:
+                    for numero_tour in range(6):
+                        choix_outil = "any" if len(noms_appeles) < 2 else "auto"
+
+                        if numero_tour == 0 and modele_actif != MODELE_REPLI_GEMINI:
+                            try:
+                                interaction = client_sonde.interactions.create(
+                                    model=modele_actif,
+                                    store=False,
+                                    system_instruction=SYSTEM_INSTRUCTION,
+                                    input=historique,
+                                    tools=declarations_gemini,
+                                    generation_config={
+                                        "thinking_level": "low",
+                                        "tool_choice": choix_outil,
+                                    },
+                                    timeout=20.0,
+                                )
+                                _DERNIER_MODELE_DISPONIBLE = modele_actif
+                            except Exception as err_api:
+                                msg_err = str(err_api).lower()
+                                if any(
+                                    code in msg_err
+                                    for code in (
+                                        "503",
+                                        "429",
+                                        "unavailable",
+                                        "high demand",
+                                        "overloaded",
+                                        "timed out",
+                                        "timeout",
+                                    )
+                                ):
+                                    modele_actif = MODELE_REPLI_GEMINI
+                                    _DERNIER_MODELE_DISPONIBLE = MODELE_REPLI_GEMINI
+                                    interaction = client_execution.interactions.create(
+                                        model=modele_actif,
+                                        store=False,
+                                        system_instruction=SYSTEM_INSTRUCTION,
+                                        input=historique,
+                                        tools=declarations_gemini,
+                                        generation_config={
+                                            "thinking_level": "low",
+                                            "tool_choice": choix_outil,
+                                        },
+                                        timeout=30.0,
+                                    )
+                                else:
+                                    raise
+                        else:
                             interaction = client_execution.interactions.create(
                                 model=modele_actif,
                                 store=False,
                                 system_instruction=SYSTEM_INSTRUCTION,
                                 input=historique,
-                                tools=TOOLS_DECLARATIONS,
+                                tools=declarations_gemini,
                                 generation_config={
                                     "thinking_level": "low",
                                     "tool_choice": choix_outil,
                                 },
                                 timeout=30.0,
                             )
-                        else:
-                            raise
-                else:
-                    interaction = client_execution.interactions.create(
-                        model=modele_actif,
-                        store=False,  # RGPD : aucune conservation serveur des interactions
-                        system_instruction=SYSTEM_INSTRUCTION,
-                        input=historique,
-                        tools=TOOLS_DECLARATIONS,
-                        generation_config={
-                            "thinking_level": "low",
-                            "tool_choice": choix_outil,
-                        },
-                        timeout=30.0,
+
+                        interaction_finale = interaction
+                        resultats_outils: list[dict[str, Any]] = []
+
+                        for etape in interaction.steps:
+                            historique.append(etape.model_dump(exclude_none=True))
+                            if etape.type == "function_call":
+                                nom_fn = etape.name
+                                args_fn = dict(etape.arguments or {})
+
+                                if nom_fn not in OUTILS_MCP_REDACTION:
+                                    sortie_outil = json.dumps(
+                                        {"erreur": f"Outil MCP non autorisé en rédaction : {nom_fn}"},
+                                        ensure_ascii=False,
+                                    )
+                                else:
+                                    rep_mcp = await client_mcp.call_tool(nom_fn, args_fn)
+                                    sortie_outil = _extraire_texte_resultat_mcp(rep_mcp)
+
+                                noms_appeles.add(nom_fn)
+                                args_str = ", ".join(f"{k}={repr(v)}" for k, v in args_fn.items())
+                                outils_traces.append(f"mcp://{nom_fn}({args_str})")
+
+                                if nom_fn == "lire_fiche_prospect":
+                                    fiche_dict = json.loads(sortie_outil)
+                                elif nom_fn == "consulter_offre_pme":
+                                    offre_dict = json.loads(sortie_outil)
+
+                                resultats_outils.append(
+                                    {
+                                        "type": "function_result",
+                                        "name": nom_fn,
+                                        "call_id": etape.id,
+                                        "result": [{"type": "text", "text": sortie_outil}],
+                                    }
+                                )
+
+                        if not resultats_outils:
+                            break
+                        historique.extend(resultats_outils)
+                except Exception as err_boucle:
+                    msg_b = str(err_boucle).lower()
+                    if any(
+                        code in msg_b
+                        for code in (
+                            "503",
+                            "429",
+                            "unavailable",
+                            "high demand",
+                            "overloaded",
+                            "timed out",
+                            "timeout",
+                        )
+                    ):
+                        surcharge_api_503 = True
+                    else:
+                        raise
+
+                if not fiche_dict:
+                    rep_f = await client_mcp.call_tool(
+                        "lire_fiche_prospect", {"prospect_id": int(prospect_id)}
+                    )
+                    fiche_dict = json.loads(_extraire_texte_resultat_mcp(rep_f))
+                    outils_traces.append(
+                        f"mcp://lire_fiche_prospect(prospect_id={int(prospect_id)})"
+                    )
+                if not offre_dict:
+                    sec_s = fiche_dict.get("secteur", "")
+                    rep_o = await client_mcp.call_tool(
+                        "consulter_offre_pme", {"secteur": sec_s}
+                    )
+                    offre_dict = json.loads(_extraire_texte_resultat_mcp(rep_o))
+                    outils_traces.append(
+                        f"mcp://consulter_offre_pme(secteur='{sec_s}')"
                     )
 
-                interaction_finale = interaction
+                bloc_sources = _construire_bloc_sources(fiche_dict, offre_dict)
+                texte_modele = (
+                    interaction_finale.output_text if interaction_finale else ""
+                ) or ""
 
-                resultats_outils: list[dict[str, Any]] = []
-                for etape in interaction.steps:
-                    historique.append(etape.model_dump(exclude_none=True))
-                    if etape.type == "function_call":
-                        nom_fn = etape.name
-                        args_fn = dict(etape.arguments or {})
-                        if nom_fn not in fonctions_disponibles:
-                            sortie_outil = json.dumps(
-                                {"erreur": f"Outil inconnu : {nom_fn}"},
-                                ensure_ascii=False,
-                            )
-                        else:
-                            sortie_outil = fonctions_disponibles[nom_fn](**args_fn)
-
-                        noms_appeles.add(nom_fn)
-                        args_str = ", ".join(f"{k}={repr(v)}" for k, v in args_fn.items())
-                        outils_traces.append(f"{nom_fn}({args_str})")
-
-                        if nom_fn == "lire_fiche_prospect":
-                            fiche_dict = json.loads(sortie_outil)
-                        elif nom_fn == "consulter_offre_pme":
-                            offre_dict = json.loads(sortie_outil)
-
-                        resultats_outils.append(
-                            {
-                                "type": "function_result",
-                                "name": nom_fn,
-                                "call_id": etape.id,
-                                "result": [{"type": "text", "text": sortie_outil}],
-                            }
+                if surcharge_api_503 or not texte_modele.strip():
+                    brouillon_final = _generer_brouillon_mode_demo(
+                        fiche_dict, offre_dict, bloc_sources
+                    )
+                    mode_exec = f"MCP + REPLI_HAUTE_DISPO ({modele_actif} 503)"
+                    avertissement = (
+                        "Pic de charge HTTP 503 temporaire sur les serveurs Google Gemini : "
+                        "brouillon assemblé par le moteur de continuité à partir des 2 outils MCP."
+                    )
+                else:
+                    if (
+                        not fiche_dict.get("actualite_exploitable", True)
+                        and "SIGNALEMENT REVUE" not in texte_modele.upper()
+                    ):
+                        texte_modele = (
+                            "[SIGNALEMENT REVUE : Aucune actualité récente vérifiable pour ce prospect "
+                            "— vérifier la pertinence de l'envoi avant validation.]\n\n"
+                            + texte_modele
                         )
 
-                if not resultats_outils:
-                    break
+                    brouillon_final = _garantir_bloc_sources_dans_brouillon(
+                        texte_modele, bloc_sources
+                    )
+                    mode_exec = f"MCP + API_GEMINI ({modele_actif})"
+                    avertissement = ""
 
-                historique.extend(resultats_outils)
-
-            # Filet de sécurité si le modèle n'a pas appelé l'un des deux outils
-            if not fiche_dict:
-                fiche_dict = json.loads(lire_fiche_prospect(int(prospect_id)))
-                outils_traces.append(
-                    f"lire_fiche_prospect(prospect_id={int(prospect_id)}) [secours]"
-                )
-            if not offre_dict:
-                secteur_secours = fiche_dict.get("secteur", "")
-                offre_dict = json.loads(consulter_offre_pme(secteur_secours))
-                outils_traces.append(
-                    f"consulter_offre_pme(secteur='{secteur_secours}') [secours]"
-                )
-
-            bloc_sources = _construire_bloc_sources(fiche_dict, offre_dict)
-            texte_modele = (
-                interaction_finale.output_text if interaction_finale else ""
-            ) or ""
-
-            # Garde-fou déterministe (lint) si l'actualité est vide mais non signalée
-            if (
-                not fiche_dict.get("actualite_exploitable", True)
-                and "SIGNALEMENT REVUE" not in texte_modele.upper()
-            ):
-                texte_modele = (
-                    "[SIGNALEMENT REVUE : Aucune actualité récente vérifiable pour ce prospect "
-                    "— vérifier la pertinence de l'envoi avant validation.]\n\n"
-                    + texte_modele
-                )
-
-            brouillon_final = _garantir_bloc_sources_dans_brouillon(
-                texte_modele, bloc_sources
-            )
-            mode_exec = f"API_GEMINI ({modele_actif})"
-            avertissement = ""
-
-        # Enregistrement dans `audit_agent.log` et dans `journal_generations`
-        _journaliser_appel_local(
+        _journaliser_appel_hybride(
             prospect_id=int(prospect_id),
             mode_execution=mode_exec,
             outils_appeles=outils_traces,
             sources_citees=bloc_sources,
             brouillon=brouillon_final,
+            db_path=db_path,
             log_path=log_path,
         )
 
@@ -629,131 +652,60 @@ def generer_brouillon_prospect(
             "brouillon": brouillon_final,
         }
     finally:
-        _ACTIVE_DB_PATH.reset(jeton_ctx)
+        mcp_server.ACTIVE_DB_PATH.reset(jeton)
 
 
-# ============================================================================
-# ENVOI DÉCLENCHÉ APRÈS VALIDATION HUMAINE (SMTP DIRECT & MESSAGERIE PRÉ-REMPLIE)
-# ============================================================================
-
-MENTION_OPPOSITION_RGPD = (
-    "---\n"
-    "Conformément au RGPD (intérêt légitime B2B), ce courriel vous est adressé en lien "
-    "avec vos fonctions professionnelles. Pour ne plus être contacté, répondez simplement « STOP »."
-)
-
-
-def recuperer_configuration_smtp() -> dict[str, Any]:
-    """Lit les paramètres SMTP optionnels dans `.env`."""
-    load_dotenv(dotenv_path=ENV_PATH, override=True)
-    hote = (os.getenv("SMTP_HOST") or "").strip()
-    port_brut = (os.getenv("SMTP_PORT") or "587").strip()
-    utilisateur = (os.getenv("SMTP_USER") or "").strip()
-    mot_de_passe = (os.getenv("SMTP_PASSWORD") or "").strip()
-    nom_expediteur = (
-        os.getenv("SMTP_FROM_NAME") or "Direction Commerciale - HexaConseil Digital"
-    ).strip()
-
-    try:
-        port = int(port_brut)
-    except ValueError:
-        port = 587
-
-    est_actif = bool(hote and utilisateur and mot_de_passe)
-    return {
-        "actif": est_actif,
-        "host": hote,
-        "port": port,
-        "user": utilisateur,
-        "password": mot_de_passe,
-        "from_name": nom_expediteur,
-    }
-
-
-def smtp_est_configure() -> bool:
-    """Retourne True si un serveur SMTP complet est configuré dans `.env`."""
-    return bool(recuperer_configuration_smtp()["actif"])
-
-
-def preparer_email_propre(brouillon_brut: str, entreprise: str) -> tuple[str, str]:
-    """
-    Nettoie un brouillon validé avant expédition réelle au prospect :
-    1. Retire les encarts internes `[SIGNALEMENT REVUE : ...]` destinés au seul cadre.
-    2. Retire le bloc technique `SOURCES VÉRIFIABLES` (conservé dans l'audit local).
-    3. Extrait la ligne `Objet : ...` si présente.
-    4. Ajoute la mention légale d'opposition B2B (RGPD Art. 21 / CPCE L.34-5).
-    """
-    texte = (brouillon_brut or "").strip()
-
-    # 1. Retrait du bloc final interne SOURCES VÉRIFIABLES
-    texte = re.split(r"\n---\s*\nSOURCES VÉRIFIABLES\s*:", texte, maxsplit=1)[0].strip()
-
-    # 2. Retrait d'un éventuel encart interne [SIGNALEMENT REVUE : ...]
-    texte = re.sub(
-        r"^\s*\[SIGNALEMENT REVUE\s*:[^\]]*\]\s*",
-        "",
-        texte,
-        flags=re.IGNORECASE,
-    ).strip()
-
-    # 3. Extraction de l'objet s'il figure en tête du brouillon
-    sujet = f"Échange autour de vos enjeux — {entreprise}"
-    lignes = texte.splitlines()
-    corps_lignes: list[str] = []
-    objet_extrait = False
-
-    for ligne in lignes:
-        correspondance_objet = re.match(
-            r"^\s*(?:objet|subject)\s*:\s*(.+)$", ligne, flags=re.IGNORECASE
+def generer_brouillon_prospect(
+    prospect_id: int,
+    db_path: Path | str | None = None,
+    log_path: Path = AUDIT_LOG_PATH,
+    forcer_mode_demo: bool = False,
+) -> dict[str, Any]:
+    """Point d'entrée synchrone : orchestre Gemini et le Serveur MCP officiel."""
+    return _executer_async(
+        _generer_brouillon_mcp_async(
+            prospect_id=prospect_id,
+            db_path=db_path,
+            log_path=log_path,
+            forcer_mode_demo=forcer_mode_demo,
         )
-        if not objet_extrait and correspondance_objet and not corps_lignes:
-            sujet = correspondance_objet.group(1).strip()
-            objet_extrait = True
-            continue
-        corps_lignes.append(ligne)
-
-    corps_propre = "\n".join(corps_lignes).strip()
-
-    # 4. Ajout de la mention d'opposition RGPD B2B si absente
-    if "répondez simplement « stop »" not in corps_propre.lower() and "stop" not in corps_propre.lower():
-        corps_propre = f"{corps_propre}\n\n{MENTION_OPPOSITION_RGPD}"
-
-    return sujet, corps_propre
-
-
-def construire_liens_messagerie(
-    destinataire: str, sujet: str, corps_propre: str
-) -> dict[str, str]:
-    """
-    Génère des liens encodés (`%20`) prêts à ouvrir en 1 clic dans le client mail
-    par défaut (`mailto:`), Gmail Web ou Outlook Web.
-    """
-    dest_enc = urllib.parse.quote((destinataire or "").strip(), safe="@._+-")
-    sujet_enc = urllib.parse.quote(sujet, safe="")
-    corps_crlf = corps_propre.replace("\r\n", "\n").replace("\n", "\r\n")
-    corps_enc = urllib.parse.quote(corps_crlf, safe="")
-
-    return {
-        "mailto": f"mailto:{dest_enc}?subject={sujet_enc}&body={corps_enc}",
-        "gmail_web": (
-            f"https://mail.google.com/mail/?view=cm&fs=1"
-            f"&to={dest_enc}&su={sujet_enc}&body={corps_enc}"
-        ),
-        "outlook_web": (
-            f"https://outlook.office.com/mail/deeplink/compose"
-            f"?to={dest_enc}&subject={sujet_enc}&body={corps_enc}"
-        ),
-    }
-
-
-def _est_domaine_fictif_test(email_destinataire: str) -> bool:
-    """Détecte les domaines fictifs du jeu d'essai pour éviter tout rebond SMTP externe."""
-    domaine = (email_destinataire or "").strip().lower().split("@")[-1]
-    return (
-        domaine.endswith("-exemple.fr")
-        or domaine.endswith(".example")
-        or domaine in {"example.com", "example.org", "example.net", "exemple.fr", "test.fr"}
     )
+
+
+# ============================================================================
+# VALIDATION HUMAINE + EXPÉDITION RÉELLE VIA L'OUTIL MCP DÉDIÉ
+# ============================================================================
+
+
+async def _valider_et_envoyer_mcp_async(
+    prospect_id: int,
+    brouillon_valide: str,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    jeton = mcp_server.ACTIVE_DB_PATH.set(db_path)
+    try:
+        # 1. Enregistre d'abord la validation humaine (déverrouille le garde-fou HITL du serveur MCP)
+        database.mettre_a_jour_statut_et_brouillon(
+            prospect_id=int(prospect_id),
+            nouveau_statut="VALIDE_HUMAIN",
+            brouillon_edite=brouillon_valide,
+            decision_humaine="VALIDE_HUMAIN",
+            db_path=db_path,
+        )
+
+        # 2. Appelle l'outil MCP `envoyer_email_prospect_valide` via `mcp.Client`
+        async with Client(_cible_serveur_mcp()) as client_mcp:
+            rep_mcp = await client_mcp.call_tool(
+                "envoyer_email_prospect_valide",
+                {
+                    "prospect_id": int(prospect_id),
+                    "brouillon_valide": brouillon_valide,
+                },
+            )
+            texte_json = _extraire_texte_resultat_mcp(rep_mcp)
+            return json.loads(texte_json)
+    finally:
+        mcp_server.ACTIVE_DB_PATH.reset(jeton)
 
 
 def envoyer_email_apres_validation_humaine(
@@ -761,77 +713,14 @@ def envoyer_email_apres_validation_humaine(
     destinataire: str,
     entreprise: str,
     brouillon_valide: str,
-    log_path: Path = AUDIT_LOG_PATH,
+    db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """
-    Expédie l'e-mail en TLS/SSL via `smtplib` UNIQUEMENT après clic explicite de
-    validation par le responsable commercial (Human-in-the-Loop).
-    """
-    sujet, corps_propre = preparer_email_propre(brouillon_valide, entreprise)
-    cfg = recuperer_configuration_smtp()
-
-    if not cfg["actif"]:
-        return {
-            "envoye": False,
-            "code": "SMTP_NON_CONFIGURE",
-            "sujet": sujet,
-            "corps_propre": corps_propre,
-            "message": (
-                "Validation humaine enregistrée. Aucun serveur SMTP n'étant configuré dans `.env`, "
-                "utilisez les boutons ci-dessous pour ouvrir l'e-mail pré-rempli en 1 clic dans "
-                "votre messagerie (ou renseignez `SMTP_HOST`, `SMTP_USER`, `SMTP_PASSWORD` dans `.env`)."
-            ),
-        }
-
-    if _est_domaine_fictif_test(destinataire):
-        return {
-            "envoye": False,
-            "code": "DOMAINE_FICTIF_PROTEGE",
-            "sujet": sujet,
-            "corps_propre": corps_propre,
-            "message": (
-                f"Validation enregistrée. L'adresse `{destinataire}` utilise un domaine fictif "
-                "de test (`*-exemple.fr`) : l'expédition SMTP réelle a été bloquée par sécurité "
-                "anti-rebond. Importez une adresse réelle pour déclencher l'envoi SMTP effectif."
-            ),
-        }
-
-    msg = EmailMessage()
-    msg["Subject"] = sujet
-    msg["From"] = f"{cfg['from_name']} <{cfg['user']}>"
-    msg["To"] = destinataire.strip()
-    msg.set_content(corps_propre)
-
-    contexte_ssl = ssl.create_default_context()
-    if cfg["port"] == 465:
-        with smtplib.SMTP_SSL(cfg["host"], cfg["port"], context=contexte_ssl, timeout=20) as serveur:
-            serveur.login(cfg["user"], cfg["password"])
-            serveur.send_message(msg)
-    else:
-        with smtplib.SMTP(cfg["host"], cfg["port"], timeout=20) as serveur:
-            serveur.ehlo()
-            serveur.starttls(context=contexte_ssl)
-            serveur.ehlo()
-            serveur.login(cfg["user"], cfg["password"])
-            serveur.send_message(msg)
-
-    # Trace locale de l'expédition déclenchée par l'humain
-    horodatage = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    if not log_path.exists():
-        log_path.write_text(ENTETE_AUDIT_LOG, encoding="utf-8")
-    with log_path.open("a", encoding="utf-8") as fichier_log:
-        fichier_log.write(
-            f"[{horodatage}] PROSPECT_ID={prospect_id} | ACTION=ENVOI_SMTP_APRES_VALIDATION_HUMAINE\n"
-            f"  DESTINATAIRE : {destinataire} | SERVEUR_SMTP : {cfg['host']}:{cfg['port']}\n"
-            f"  OBJET_ENVOYE : {sujet}\n"
-            + ("-" * 76)
-            + "\n"
+    """Valide le brouillon humain puis déclenche l'outil MCP `envoyer_email_prospect_valide`."""
+    del destinataire, entreprise  # Lus directement en base par l'outil MCP sécurisé
+    return _executer_async(
+        _valider_et_envoyer_mcp_async(
+            prospect_id=prospect_id,
+            brouillon_valide=brouillon_valide,
+            db_path=db_path,
         )
-
-    return {
-        "envoye": True,
-        "code": "ENVOYE_SMTP",
-        "sujet": sujet,
-        "corps_propre": corps_propre,
-        "message": f"Validation enregistrée et e-mail expédié par SMTP à {destinataire} !",
-    }
+    )

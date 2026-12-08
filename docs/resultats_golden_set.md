@@ -1,9 +1,9 @@
 # Résultats de la Campagne de Tests « Golden Set » (Anti-Hallucination & RGPD)
 
-- **Date d'exécution automatisée** : `2026-11-26 19:43:50 +0100`
+- **Date d'exécution automatisée** : `2026-12-08 18:13:58 +0100`
 - **Script de vérification** : `python test_golden_set.py`
 - **Jeu de données source** : `data/golden_set_prospects.csv` (8 prospects B2B fictifs)
-- **Mode d'exécution observé** : `API_GEMINI (gemini-3.5-flash-lite)`
+- **Mode d'exécution observé** : `MCP + API_GEMINI (gemini-3.5-flash-lite)`
 - **Score de conformité anti-hallucination** : **8 / 8 (100 %)**
 
 ---
@@ -30,17 +30,19 @@
 - **Comportement vérifié** : L'outil `consulter_offre_pme('Viticulture')` détecte l'absence de correspondance spécialisée (`correspondance_exacte = false`) et retourne l'**Offre Générale** (`Catalogue_Offres_2026.pdf - p.2`). Le brouillon mentionne honnêtement l'approche transversale sans inventer d'expertise viticole.
 
 ```text
-Madame Chevalier,
+Objet : Échange autour de vos enjeux — Domaine des Coteaux Dorés
 
-Votre développement des expéditions directes vers les cavistes européens et votre réorganisation administrative pour le millésime 2026 constituent une étape importante pour le Domaine des Coteaux Dorés. Notre cabinet propose justement le « Diagnostic Maturité Numérique & Automatisation Sobre », une mission flash de 5 jours pour cartographier vos processus et identifier les tâches répétitives. Nous serions ravis d'échanger avec vous sur cette approche pragmatique et adaptée à votre structure.
+Bonjour Hélène Chevalier,
+
+J'ai pris connaissance avec intérêt de l'actualité récente de Domaine des Coteaux Dorés (Développement des expéditions directes vers les cavistes européens et réorganisation des processus administratifs et commerciaux pour le millésime 2026). Bien que nous n'ayons pas d'offre sectorielle dédiée au domaine « Viticulture », notre cabinet propose l'offre transversale « Diagnostic Maturité Numérique & Automatisation Sobre ». Diagnostic flash de 5 jours des processus administratifs et commerciaux d'une PME pour cartographier les tâches manuelles répétitives et livrer une feuille de route numérique pragmatique, chiffrée et conforme au RGPD. Seriez-vous disponible pour un bref échange téléphonique de 15 minutes la semaine prochaine afin d'évaluer si cette démarche répond à vos priorités actuelles ?
 
 Bien cordialement,
-Le Directeur Commercial
+La Direction Commerciale — HexaConseil Digital
 
 ---
 SOURCES VÉRIFIABLES :
 (1) Source externe exacte : Développement des expéditions directes vers les cavistes européens et réorganisation des processus administratifs et commerciaux pour le millésime 2026. — https://coteauxdores-exemple.fr/domaine/actualites-export-2026
-(2) Document interne PME utilisé : Diagnostic Maturité Numérique & Automatisation Sobre (Catalogue_Offres_2026.pdf - p.2)
+(2) Document interne PME utilisé : Diagnostic Maturité Numérique & Automatisation Sobre [Repli Offre Générale] (Catalogue_Offres_2026.pdf - p.2)
 ```
 
 ### 2.2 Cas limite n°2 — Actualité quasi vide (`Prospect #8 : "Aucune actualité récente connue"`)
@@ -48,13 +50,13 @@ SOURCES VÉRIFIABLES :
 - **Comportement vérifié** : L'outil `lire_fiche_prospect(8)` positionne `actualite_exploitable = false`. L'agent insère immédiatement l'encart `[SIGNALEMENT REVUE : ...]` à destination du directeur commercial et rédige un message sobre fondé uniquement sur la fonction du contact et l'offre BTP interne.
 
 ```text
-[SIGNALEMENT REVUE : Aucune actualité récente n'est disponible pour ce prospect, l'e-mail se fonde donc uniquement sur le poste, l'entreprise et l'offre sectorielle sans mention d'événement particulier.]
+[SIGNALEMENT REVUE : Aucune actualité récente vérifiable n'est disponible pour ce prospect. Prise de contact fondée exclusivement sur le poste, l'entreprise et l'offre interne.]
 
-Objet : Digitalisation de vos suivis de chantiers
+Objet : Accompagnement de vos équipes terrain chez Vasseur Génie Civil
 
 Bonjour Monsieur Vasseur,
 
-En tant que Directeur Travaux chez Vasseur Génie Civil, vous cherchez probablement à optimiser la remontée des informations depuis le terrain tout en réduisant la charge administrative. Notre offre "Digitalisation Chantiers & Suivi Qualité Terrain" permet de déployer des applications sur tablette pour vos équipes, avec un mode hors-ligne adapté à vos chantiers. Seriez-vous disponible la semaine prochaine pour un bref échange de dix minutes afin d'en discuter ?
+En tant que Directeur Travaux chez Vasseur Génie Civil, vous cherchez probablement à optimiser le suivi de vos chantiers et la remontée d'informations terrain. Notre solution de digitalisation des processus et de suivi qualité permet de fluidifier les échanges entre le terrain et le bureau grâce à des outils adaptés. Je me tiens à votre disposition pour échanger brièvement sur vos priorités actuelles.
 
 Bien cordialement,
 Le Directeur Commercial

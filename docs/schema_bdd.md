@@ -1,15 +1,15 @@
-# Modélisation de la Base de Données Locale (`agent_pme.db`)
+# Modélisation de la Base de Données Cloud v2 (`PostgreSQL Supabase UE` & `MCP`)
 
-Ce document présente l'architecture relationnelle implémentée dans `database.py` (SQLite 3), le Modèle Logique de Données (MLD), les règles d'intégrité référentielle et la justification du principe de **minimisation des données** (Article 5.1.c du RGPD).
+Ce document présente l'architecture relationnelle `v2` implémentée dans `database.py` sur **PostgreSQL managé (Supabase, région Union Européenne `eu-west-1` Irlande)**, sécurisée par **Row-Level Security (RLS)** et interrogée via le **Serveur MCP officiel (`mcp_server.py`)**. Un repli automatique SQLite3 est conservé pour les tests unitaires hors-ligne.
 
 ---
 
-## 1. Schéma Entités-Relations (Diagramme Mermaid)
+## 1. Schéma Entités-Relations v2 (Diagramme Mermaid)
 
 ```mermaid
 erDiagram
     BASE_CONNAISSANCES {
-        INTEGER id PK "Identifiant auto-incrémenté"
+        BIGINT id PK "Identité auto-générée"
         TEXT secteur_cible "Secteur visé (ex: Transport & Logistique, Offre Générale)"
         TEXT nom_offre "Intitulé officiel de l'offre commerciale PME"
         TEXT argumentaire "Périmètre factuel autorisé à la rédaction"
@@ -17,25 +17,34 @@ erDiagram
     }
 
     PROSPECTS {
-        INTEGER id PK "Identifiant auto-incrémenté"
+        BIGINT id PK "Identité auto-générée"
         TEXT nom "Prénom et nom du contact professionnel B2B"
         TEXT poste "Fonction exercée dans l'entreprise cible"
-        TEXT entreprise "Raison sociale ou enseigne de l'organisation"
+        TEXT entreprise "Raison sociale de l'organisation"
         TEXT secteur "Secteur d'activité déclaré du prospect"
-        TEXT email UK "Adresse professionnelle B2B unique (conservée en local)"
+        TEXT email UK "Adresse professionnelle B2B unique (filtrée par MCP lors de la rédaction)"
         TEXT actualite_source "Fait d'actualité public vérifiable (ou mention d'absence)"
         TEXT url_source "Lien HTTP(S) de vérification de la source externe"
         TEXT statut "A_TRAITER | EN_ATTENTE_CONTROLE | VALIDE_HUMAIN | REJETE"
     }
 
     JOURNAL_GENERATIONS {
-        INTEGER id PK "Identifiant auto-incrémenté de la trace"
-        INTEGER prospect_id FK "Référence vers PROSPECTS.id (ON DELETE CASCADE)"
-        INTEGER offre_id FK "Référence vers BASE_CONNAISSANCES.id (ON DELETE SET NULL)"
+        BIGINT id PK "Identité auto-générée"
+        BIGINT prospect_id FK "Référence vers PROSPECTS.id (ON DELETE CASCADE + Index)"
+        BIGINT offre_id FK "Référence vers BASE_CONNAISSANCES.id (ON DELETE SET NULL + Index)"
         TEXT brouillon_genere "Texte soumis au contrôle humain (éditable en revue)"
         TEXT sources_citees "Couple structuré : URL externe + document interne PME"
-        TEXT decision_humaine "EN_ATTENTE_CONTROLE | VALIDE_HUMAIN | REJETE"
-        TEXT date_creation "Horodatage ISO 8601 de la génération"
+        TEXT decision_humaine "EN_ATTENTE_CONTROLE | VALIDE_HUMAIN | VALIDE_ET_ENVOYE_MCP | REJETE"
+        TEXT date_creation "Horodatage ISO 8601"
+    }
+
+    JOURNAL_AUDIT_MCP {
+        BIGINT id PK "Identité auto-générée"
+        TEXT horodatage "Horodatage ISO 8601"
+        BIGINT prospect_id "Identifiant du prospect concerné"
+        TEXT action "GENERATION_MCP | ENVOI_REEL_MCP_SUCCES | ENVOI_MCP_BLOQUE_DOMAINE_FICTIF"
+        TEXT outils_mcp "Liste exacte des Tools MCP invoqués (mcp://...)"
+        TEXT details "Trace complète d'audit anti-hallucination (persiste aux redémarrages Cloud)"
     }
 
     PROSPECTS ||--o{ JOURNAL_GENERATIONS : "fait l'objet de (CASCADE)"
@@ -44,40 +53,12 @@ erDiagram
 
 ---
 
-## 2. Modèle Logique de Données (MLD Relationnel)
+## 2. Sécurité Cloud PostgreSQL & Bonnes Pratiques Supabase
 
-- **`base_connaissances`** (`id`, `secteur_cible`, `nom_offre`, `argumentaire`, `document_source`)
-  - Clé primaire : `id`.
-  - Pré-remplie à l'initialisation avec **4 offres réalistes** couvrant *Conseil IT & Logiciel* (`p.4`), *Transport & Logistique* (`p.9`), *Industrie & BTP* (`p.14`) et *Offre Générale* (`p.2`).
-- **`prospects`** (`id`, `nom`, `poste`, `entreprise`, `secteur`, `email` [UNIQUE], `actualite_source`, `url_source`, `statut` [CHECK])
-  - Clé primaire : `id`.
-  - Contrainte d'unicité sur `email` afin d'éviter la duplication de fiches lors d'imports CSV successifs (`INSERT OR IGNORE`).
-  - Contrainte de domaine `CHECK` sur `statut` restreignant les valeurs à `'A_TRAITER'`, `'EN_ATTENTE_CONTROLE'`, `'VALIDE_HUMAIN'` et `'REJETE'`.
-- **`journal_generations`** (`id`, `#prospect_id`, `#offre_id`, `brouillon_genere`, `sources_citees`, `decision_humaine`, `date_creation`)
-  - Clé primaire : `id`.
-  - Clé étrangère `#prospect_id` référençant `prospects(id)` avec **`ON DELETE CASCADE`**.
-  - Clé étrangère `#offre_id` référençant `base_connaissances(id)` avec **`ON DELETE SET NULL`** (permet au directeur commercial de retirer une ancienne offre du catalogue dans l'Onglet 2 sans corrompre l'historique d'audit des brouillons déjà produits).
-
-> **Point technique critique sous SQLite** : Par défaut, SQLite désactive le contrôle des clés étrangères à l'ouverture d'une connexion. Le gestionnaire de contexte `get_connection()` dans `database.py` exécute donc systématiquement `PRAGMA foreign_keys = ON;` à chaque connexion avant toute requête SQL.
-
----
-
-## 3. Justification de la minimisation des données (RGPD Art. 5.1.c)
-
-Le schéma exclut délibérément toute donnée superflue ou intrusive que l'on retrouve fréquemment dans les CRM commerciaux surdimensionnés :
-
-| Catégorie d'attribut | Décision de modélisation | Justification métier et RGPD |
-|---|---|---|
-| `nom`, `poste`, `entreprise`, `secteur` | **Conservé** | Strictement indispensable pour vérifier l'adéquation B2B entre les missions professionnelles de l'interlocuteur et l'offre de la PME (exigence CNIL pour la prospection B2B). |
-| `email` | **Conservé en local uniquement** | Nécessaire au cadre commercial après validation manuelle, mais **exclu du JSON retourné par `lire_fiche_prospect()` au LLM externe** (*Privacy by Design*). |
-| `actualite_source`, `url_source` | **Conservé** | Indispensable à la lutte contre les hallucinations et à la vérification manuelle en un clic (*« Vérifier la source externe »*). |
-| Téléphone mobile direct, âge, genre, photo, profil psychologique, réseaux sociaux privés | **Exclu** | Données disproportionnées au regard de la finalité de premier contact professionnel par courriel. |
-| Scoring comportemental automatisé, tracking d'ouverture invisible (pixel espion) | **Exclu** | Prévient tout profilage intrusif et maintient une gouvernance *Human-in-the-Loop* transparente. |
-
----
-
-## 4. Garanties techniques d'effacement et de portabilité
-
-1. **Droit à l'effacement unitaire (`purger_prospect`)** : Un simple `DELETE FROM prospects WHERE id = ?` déclenche automatiquement la destruction immédiate de tous les brouillons rattachés dans `journal_generations` via `ON DELETE CASCADE`, ne laissant aucun enregistrement orphelin contenant le nom du prospect dans la base SQLite.
-2. **Purge globale (`purger_tous_prospects`)** : Efface en une transaction atomique toutes les lignes de `prospects` et `journal_generations` et réinitialise les compteurs `sqlite_sequence`, tout en préservant le patrimoine documentaire non personnel de la PME (`base_connaissances`).
-3. **Portabilité (`exporter_crm_json` / `exporter_crm_csv`)** : Restitue l'intégralité des tables dans des formats standards, ouverts et interopérables (UTF-8).
+1. **Row-Level Security (RLS) activé sur 100 % des tables (`rowsecurity = true`)** :
+   - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY;` est appliqué sur `base_connaissances`, `prospects`, `journal_generations` et `journal_audit_mcp`.
+   - Les privilèges des rôles publics PostgREST (`anon` et `authenticated`) sont explicitement révoqués (`REVOKE ALL`) : aucune donnée ne peut être interrogée depuis Internet via une clé publique REST ; seul le **Serveur MCP backend** authentifié en TLS (`sslmode=require`) accède aux tables.
+2. **Indexation explicite des clés étrangères** :
+   - Contrairement aux clés primaires, PostgreSQL n'indexe pas automatiquement les colonnes de clés étrangères. Deux index (`idx_journal_gen_prospect_id` et `idx_journal_gen_offre_id`) garantissent des performances constantes lors des jointures et des purges RGPD `ON DELETE CASCADE`.
+3. **Persistance Cloud des journaux d'audit (`journal_audit_mcp`)** :
+   - Sur un serveur Cloud (Streamlit Cloud / Cloud Run / Render), le système de fichiers local du conteneur est éphémère. La table `journal_audit_mcp` garantit la conservation intègre des preuves d'appels d'outils MCP et des décisions humaines.

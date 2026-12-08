@@ -1,11 +1,12 @@
 """
-Modélisation SQLite, opérations CRUD, portabilité (JSON/CSV) et purge RGPD.
+Couche Base de Données Hybride v2 : PostgreSQL Cloud (Supabase UE) + Repli SQLite3.
 
-Ce module gère la base locale `agent_pme.db` selon le principe strict de
-minimisation des données (Article 5.1.c du RGPD) avec trois tables normalisées :
-1. `base_connaissances` : offres commerciales internes et documents sources.
-2. `prospects` : données B2B strictement nécessaires à la prospection sourcée.
-3. `journal_generations` : traçabilité des brouillons générés et du contrôle humain.
+- En production / mode connecté (`DATABASE_URL` défini dans `.env` ou les Secrets Cloud) :
+  se connecte en TLS (`sslmode=require`) à PostgreSQL hébergé en Union Européenne (Supabase),
+  active la sécurité Row-Level Security (RLS), révoque les accès publics `anon`/`authenticated`
+  sur l'API REST PostgREST, indexe les clés étrangères et persiste les journaux d'audit MCP en base.
+- En mode hors-ligne ou lors de tests unitaires isolés (`db_path` local explicite) :
+  bascule de façon transparente sur SQLite3 (`PRAGMA foreign_keys = ON`).
 """
 
 from __future__ import annotations
@@ -14,13 +15,19 @@ from contextlib import contextmanager
 import csv
 import io
 import json
+import os
 import sqlite3
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from dotenv import load_dotenv
+import psycopg
+from psycopg.rows import dict_row
+
 BASE_DIR = Path(__file__).resolve().parent
+ENV_PATH = BASE_DIR / ".env"
 DEFAULT_DB_PATH = BASE_DIR / "agent_pme.db"
 
 STATUTS_VALIDES = (
@@ -83,6 +90,8 @@ OFFRES_INITIALES: list[tuple[str, str, str, str]] = [
     ),
 ]
 
+_PG_INITIALISE: bool = False
+
 
 def _normaliser_texte(valeur: str) -> str:
     """Normalise une chaîne (minuscules, sans accents superflus) pour la comparaison."""
@@ -91,29 +100,177 @@ def _normaliser_texte(valeur: str) -> str:
     return " ".join(sans_accents.lower().strip().split())
 
 
+def obtenir_database_url() -> str:
+    """Récupère `DATABASE_URL` depuis l'environnement ou `.env`."""
+    if ENV_PATH.exists():
+        load_dotenv(dotenv_path=ENV_PATH, override=False)
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if "[MOT_DE_PASSE]" in url or "[YOUR-PASSWORD]" in url:
+        return ""
+    if url.startswith(("postgresql://", "postgres://")):
+        return url
+    return ""
+
+
+def _utiliser_postgres(db_path: Path | str | None = None) -> bool:
+    """Utilise PostgreSQL Cloud sauf si un chemin SQLite de test explicite est fourni."""
+    if db_path is not None and Path(db_path) != DEFAULT_DB_PATH:
+        return False
+    return bool(obtenir_database_url())
+
+
+def infos_moteur_bdd(db_path: Path | str | None = None) -> dict[str, Any]:
+    """Retourne les métadonnées du moteur actif pour l'affichage de conformité dans l'UI."""
+    if _utiliser_postgres(db_path):
+        url = obtenir_database_url()
+        hote = url.split("@")[-1].split("/")[0] if "@" in url else "PostgreSQL Cloud"
+        region = "Union Européenne (eu-west-1)" if "eu-" in hote else "Cloud"
+        return {
+            "est_cloud": True,
+            "moteur": "PostgreSQL Cloud (Supabase)",
+            "hote": hote,
+            "region": region,
+        }
+    return {
+        "est_cloud": False,
+        "moteur": "SQLite3 Local (repli hors-ligne)",
+        "hote": str(db_path or DEFAULT_DB_PATH),
+        "region": "Poste local",
+    }
+
+
 @contextmanager
 def get_connection(
-    db_path: Path | str = DEFAULT_DB_PATH,
-) -> Iterator[sqlite3.Connection]:
+    db_path: Path | str | None = None,
+) -> Iterator[Any]:
     """
-    Gestionnaire de contexte SQLite activant systématiquement `PRAGMA foreign_keys = ON`,
-    validant la transaction et fermant proprement le descripteur de fichier sous Windows.
+    Ouvre une connexion transactionnelle :
+    - PostgreSQL (`psycopg` avec `dict_row` et SSL) en mode Cloud,
+    - SQLite3 (`PRAGMA foreign_keys = ON`) en mode local / tests isolés.
     """
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    if _utiliser_postgres(db_path):
+        conn = psycopg.connect(
+            obtenir_database_url(),
+            row_factory=dict_row,
+            connect_timeout=15,
+        )
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    else:
+        cible = db_path or DEFAULT_DB_PATH
+        conn_sq = sqlite3.connect(str(cible))
+        conn_sq.row_factory = sqlite3.Row
+        conn_sq.execute("PRAGMA foreign_keys = ON;")
+        try:
+            yield conn_sq
+            conn_sq.commit()
+        except Exception:
+            conn_sq.rollback()
+            raise
+        finally:
+            conn_sq.close()
 
 
-def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
-    """Crée les 3 tables normalisées et pré-remplit les 4 offres PME si nécessaire."""
+def init_db(db_path: Path | str | None = None, forcer: bool = False) -> None:
+    """
+    Crée les tables normalisées (avec RLS + index FK sous PostgreSQL Supabase)
+    et pré-remplit les 4 offres PME si `base_connaissances` est vide.
+    """
+    global _PG_INITIALISE
+    if _utiliser_postgres(db_path):
+        if _PG_INITIALISE and not forcer:
+            return
+        with get_connection(db_path) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS base_connaissances (
+                        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        secteur_cible TEXT NOT NULL,
+                        nom_offre TEXT NOT NULL,
+                        argumentaire TEXT NOT NULL,
+                        document_source TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS prospects (
+                        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        nom TEXT NOT NULL,
+                        poste TEXT NOT NULL,
+                        entreprise TEXT NOT NULL,
+                        secteur TEXT NOT NULL,
+                        email TEXT NOT NULL UNIQUE,
+                        actualite_source TEXT NOT NULL,
+                        url_source TEXT NOT NULL,
+                        statut TEXT NOT NULL DEFAULT 'A_TRAITER'
+                            CHECK (statut IN ('A_TRAITER', 'EN_ATTENTE_CONTROLE', 'VALIDE_HUMAIN', 'REJETE'))
+                    );
+
+                    CREATE TABLE IF NOT EXISTS journal_generations (
+                        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        prospect_id BIGINT NOT NULL REFERENCES prospects(id) ON DELETE CASCADE,
+                        offre_id BIGINT REFERENCES base_connaissances(id) ON DELETE SET NULL,
+                        brouillon_genere TEXT NOT NULL,
+                        sources_citees TEXT NOT NULL,
+                        decision_humaine TEXT NOT NULL DEFAULT 'EN_ATTENTE_CONTROLE',
+                        date_creation TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS journal_audit_mcp (
+                        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        horodatage TEXT NOT NULL,
+                        prospect_id BIGINT,
+                        action TEXT NOT NULL,
+                        outils_mcp TEXT NOT NULL,
+                        details TEXT NOT NULL
+                    );
+
+                    -- Bonnes pratiques PostgreSQL : indexation explicite des clés étrangères et du filtre statut
+                    CREATE INDEX IF NOT EXISTS idx_journal_gen_prospect_id ON journal_generations(prospect_id);
+                    CREATE INDEX IF NOT EXISTS idx_journal_gen_offre_id ON journal_generations(offre_id);
+                    CREATE INDEX IF NOT EXISTS idx_prospects_statut ON prospects(statut);
+
+                    -- Bonnes pratiques sécurité Supabase : activation RLS sur tout le schéma public
+                    ALTER TABLE base_connaissances ENABLE ROW LEVEL SECURITY;
+                    ALTER TABLE prospects ENABLE ROW LEVEL SECURITY;
+                    ALTER TABLE journal_generations ENABLE ROW LEVEL SECURITY;
+                    ALTER TABLE journal_audit_mcp ENABLE ROW LEVEL SECURITY;
+                    """
+                )
+                # Verrouillage de l'API publique PostgREST (accès réservé au serveur MCP authentifié)
+                cur.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+                            REVOKE ALL ON TABLE base_connaissances, prospects, journal_generations, journal_audit_mcp FROM anon;
+                        END IF;
+                        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                            REVOKE ALL ON TABLE base_connaissances, prospects, journal_generations, journal_audit_mcp FROM authenticated;
+                        END IF;
+                    END
+                    $$;
+                    """
+                )
+                cur.execute("SELECT COUNT(*) AS n FROM base_connaissances;")
+                nb_offres = int(cur.fetchone()["n"])
+                if nb_offres == 0:
+                    cur.executemany(
+                        """
+                        INSERT INTO base_connaissances (secteur_cible, nom_offre, argumentaire, document_source)
+                        VALUES (%s, %s, %s, %s);
+                        """,
+                        OFFRES_INITIALES,
+                    )
+        _PG_INITIALISE = True
+        return
+
+    # Mode SQLite3 local / tests unitaires
     with get_connection(db_path) as conn:
         conn.executescript(
             """
@@ -151,9 +308,17 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 FOREIGN KEY (prospect_id) REFERENCES prospects(id) ON DELETE CASCADE,
                 FOREIGN KEY (offre_id) REFERENCES base_connaissances(id) ON DELETE SET NULL
             );
+
+            CREATE TABLE IF NOT EXISTS journal_audit_mcp (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                horodatage TEXT NOT NULL,
+                prospect_id INTEGER,
+                action TEXT NOT NULL,
+                outils_mcp TEXT NOT NULL,
+                details TEXT NOT NULL
+            );
             """
         )
-
         nb_offres = conn.execute("SELECT COUNT(*) FROM base_connaissances;").fetchone()[0]
         if nb_offres == 0:
             conn.executemany(
@@ -166,26 +331,100 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
 
 
 # ============================================================================
+# JOURNAL D'AUDIT MCP PERSISTÉ EN BASE DE DONNÉES (SURVIT AUX REDÉMARRAGES CLOUD)
+# ============================================================================
+
+
+def enregistrer_trace_audit(
+    action: str,
+    outils_mcp: str,
+    details: str,
+    prospect_id: int | None = None,
+    db_path: Path | str | None = None,
+) -> None:
+    """Enregistre une entrée d'audit horodatée en base (PostgreSQL ou SQLite)."""
+    init_db(db_path)
+    horodatage = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    pid = int(prospect_id) if prospect_id is not None else None
+    with get_connection(db_path) as conn:
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO journal_audit_mcp (horodatage, prospect_id, action, outils_mcp, details)
+                    VALUES (%s, %s, %s, %s, %s);
+                    """,
+                    (horodatage, pid, action, outils_mcp, details),
+                )
+        else:
+            conn.execute(
+                """
+                INSERT INTO journal_audit_mcp (horodatage, prospect_id, action, outils_mcp, details)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (horodatage, pid, action, outils_mcp, details),
+            )
+
+
+def lister_traces_audit(
+    limite: int = 40, db_path: Path | str | None = None
+) -> list[dict[str, Any]]:
+    """Retourne les dernières traces d'audit MCP enregistrées en base."""
+    init_db(db_path)
+    lim = max(1, int(limite))
+    with get_connection(db_path) as conn:
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, horodatage, prospect_id, action, outils_mcp, details
+                    FROM journal_audit_mcp
+                    ORDER BY id DESC
+                    LIMIT %s;
+                    """,
+                    (lim,),
+                )
+                lignes = [dict(r) for r in cur.fetchall()]
+        else:
+            lignes = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, horodatage, prospect_id, action, outils_mcp, details
+                    FROM journal_audit_mcp
+                    ORDER BY id DESC
+                    LIMIT ?;
+                    """,
+                    (lim,),
+                ).fetchall()
+            ]
+    lignes.reverse()
+    return lignes
+
+
+# ============================================================================
 # GESTION DE LA BASE DE CONNAISSANCES PME
 # ============================================================================
 
 
-def lister_offres(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+def lister_offres(db_path: Path | str | None = None) -> list[dict[str, Any]]:
     """Retourne toutes les offres commerciales enregistrées."""
     init_db(db_path)
+    requete = """
+        SELECT id, secteur_cible, nom_offre, argumentaire, document_source
+        FROM base_connaissances
+        ORDER BY id ASC;
+    """
     with get_connection(db_path) as conn:
-        lignes = conn.execute(
-            """
-            SELECT id, secteur_cible, nom_offre, argumentaire, document_source
-            FROM base_connaissances
-            ORDER BY id ASC;
-            """
-        ).fetchall()
-        return [dict(ligne) for ligne in lignes]
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(requete)
+                return [dict(r) for r in cur.fetchall()]
+        return [dict(r) for r in conn.execute(requete).fetchall()]
 
 
 def trouver_offre_par_secteur(
-    secteur: str, db_path: Path | str = DEFAULT_DB_PATH
+    secteur: str, db_path: Path | str | None = None
 ) -> dict[str, Any]:
     """
     Recherche l'offre adaptée au secteur cible dans `base_connaissances`.
@@ -194,14 +433,12 @@ def trouver_offre_par_secteur(
     offres = lister_offres(db_path)
     secteur_norm = _normaliser_texte(secteur)
 
-    # 1. Recherche de correspondance exacte sur secteur_cible
     for offre in offres:
         if _normaliser_texte(offre["secteur_cible"]) == secteur_norm:
             resultat = dict(offre)
             resultat["correspondance_exacte"] = True
             return resultat
 
-    # 2. Recherche par mots-clés métiers (sans inventer de secteur hors catalogue)
     mots_cles_secteurs: list[tuple[tuple[str, ...], str]] = [
         (("conseil it", "logiciel", "saas", "cloud", "informatique", "numerique", "tech"), "conseil it"),
         (("transport", "logistique", "supply chain", "fret", "entrepot"), "transport"),
@@ -215,14 +452,12 @@ def trouver_offre_par_secteur(
                     resultat["correspondance_exacte"] = True
                     return resultat
 
-    # 3. Repli sécurisé sur l'Offre Générale
     for offre in offres:
         if "generale" in _normaliser_texte(offre["secteur_cible"]):
             resultat = dict(offre)
             resultat["correspondance_exacte"] = False
             return resultat
 
-    # 4. Ultime filet de sécurité si l'utilisateur a supprimé l'Offre Générale
     if offres:
         resultat = dict(offres[0])
         resultat["correspondance_exacte"] = False
@@ -243,7 +478,7 @@ def ajouter_offre(
     nom_offre: str,
     argumentaire: str,
     document_source: str,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
 ) -> int:
     """Ajoute une nouvelle offre interne et retourne son identifiant."""
     init_db(db_path)
@@ -256,6 +491,17 @@ def ajouter_offre(
         raise ValueError("Tous les champs de l'offre et sa source documentaire sont obligatoires.")
 
     with get_connection(db_path) as conn:
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO base_connaissances (secteur_cible, nom_offre, argumentaire, document_source)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (secteur_propre, nom_propre, arg_propre, doc_propre),
+                )
+                return int(cur.fetchone()["id"])
         curseur = conn.execute(
             """
             INSERT INTO base_connaissances (secteur_cible, nom_offre, argumentaire, document_source)
@@ -266,14 +512,15 @@ def ajouter_offre(
         return int(curseur.lastrowid)
 
 
-def supprimer_offre(offre_id: int, db_path: Path | str = DEFAULT_DB_PATH) -> bool:
+def supprimer_offre(offre_id: int, db_path: Path | str | None = None) -> bool:
     """Supprime une offre interne par son ID (les journaux existants passent offre_id à NULL)."""
     init_db(db_path)
     with get_connection(db_path) as conn:
-        curseur = conn.execute(
-            "DELETE FROM base_connaissances WHERE id = ?;",
-            (int(offre_id),),
-        )
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM base_connaissances WHERE id = %s;", (int(offre_id),))
+                return cur.rowcount > 0
+        curseur = conn.execute("DELETE FROM base_connaissances WHERE id = ?;", (int(offre_id),))
         return curseur.rowcount > 0
 
 
@@ -304,7 +551,7 @@ def _lire_contenu_csv(source_csv: Path | str | bytes | io.IOBase) -> str:
 
 def importer_prospects_csv(
     source_csv: Path | str | bytes | io.IOBase,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """
     Importe un fichier CSV de prospects B2B avec validation stricte des colonnes,
@@ -327,13 +574,11 @@ def importer_prospects_csv(
     ajoutes = 0
     ignores_doublons = 0
     erreurs: list[str] = []
+    est_pg = _utiliser_postgres(db_path)
 
     with get_connection(db_path) as conn:
         for index_ligne, ligne in enumerate(lecteur, start=2):
-            donnees = {
-                cle: ( ligne.get(cle) or "" ).strip()
-                for cle in COLONNES_CSV_REQUISES
-            }
+            donnees = {cle: (ligne.get(cle) or "").strip() for cle in COLONNES_CSV_REQUISES}
 
             if not all(
                 [
@@ -357,23 +602,40 @@ def importer_prospects_csv(
             if not donnees["actualite_source"]:
                 donnees["actualite_source"] = "Aucune actualité récente connue"
 
-            curseur = conn.execute(
-                """
-                INSERT OR IGNORE INTO prospects
-                    (nom, poste, entreprise, secteur, email, actualite_source, url_source, statut)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'A_TRAITER');
-                """,
-                (
-                    donnees["nom"],
-                    donnees["poste"],
-                    donnees["entreprise"],
-                    donnees["secteur"],
-                    donnees["email"].lower(),
-                    donnees["actualite_source"],
-                    donnees["url_source"],
-                ),
+            valeurs = (
+                donnees["nom"],
+                donnees["poste"],
+                donnees["entreprise"],
+                donnees["secteur"],
+                donnees["email"].lower(),
+                donnees["actualite_source"],
+                donnees["url_source"],
             )
-            if curseur.rowcount > 0:
+
+            if est_pg:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO prospects
+                            (nom, poste, entreprise, secteur, email, actualite_source, url_source, statut)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, 'A_TRAITER')
+                        ON CONFLICT (email) DO NOTHING;
+                        """,
+                        valeurs,
+                    )
+                    nb_insere = cur.rowcount
+            else:
+                curseur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO prospects
+                        (nom, poste, entreprise, secteur, email, actualite_source, url_source, statut)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'A_TRAITER');
+                    """,
+                    valeurs,
+                )
+                nb_insere = curseur.rowcount
+
+            if nb_insere > 0:
                 ajoutes += 1
             else:
                 ignores_doublons += 1
@@ -393,7 +655,7 @@ def ajouter_prospect_manuel(
     email: str,
     actualite_source: str,
     url_source: str,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
 ) -> int:
     """
     Ajoute (ou met à jour si l'e-mail existe déjà) un prospect B2B unitaire,
@@ -409,7 +671,9 @@ def ajouter_prospect_manuel(
     if not ent_p:
         raise ValueError("Veuillez renseigner le nom de l'entreprise.")
     if not email_p or "@" not in email_p or "." not in email_p.split("@")[-1]:
-        raise ValueError("Veuillez saisir une adresse e-mail professionnelle valide (ex: nom@entreprise.fr).")
+        raise ValueError(
+            "Veuillez saisir une adresse e-mail professionnelle valide (ex: nom@entreprise.fr)."
+        )
 
     domaine = email_p.split("@")[-1]
     poste_p = (poste or "").strip() or "Dirigeant / Responsable métier"
@@ -420,11 +684,28 @@ def ajouter_prospect_manuel(
         url_p = f"https://{url_p}"
 
     with get_connection(db_path) as conn:
-        existant = conn.execute(
-            "SELECT id FROM prospects WHERE email = ?;",
-            (email_p,),
-        ).fetchone()
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO prospects
+                        (nom, poste, entreprise, secteur, email, actualite_source, url_source, statut)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'A_TRAITER')
+                    ON CONFLICT (email) DO UPDATE SET
+                        nom = EXCLUDED.nom,
+                        poste = EXCLUDED.poste,
+                        entreprise = EXCLUDED.entreprise,
+                        secteur = EXCLUDED.secteur,
+                        actualite_source = EXCLUDED.actualite_source,
+                        url_source = EXCLUDED.url_source,
+                        statut = 'A_TRAITER'
+                    RETURNING id;
+                    """,
+                    (nom_p, poste_p, ent_p, sec_p, email_p, actu_p, url_p),
+                )
+                return int(cur.fetchone()["id"])
 
+        existant = conn.execute("SELECT id FROM prospects WHERE email = ?;", (email_p,)).fetchone()
         if existant:
             pid = int(existant["id"])
             conn.execute(
@@ -451,13 +732,16 @@ def ajouter_prospect_manuel(
 
 def lister_prospects(
     statut_filtre: str | None = None,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Retourne la liste des prospects accompagnée, le cas échéant, de leur dernier
     brouillon généré et des sources associées.
     """
     init_db(db_path)
+    est_pg = _utiliser_postgres(db_path)
+    marqueur = "%s" if est_pg else "?"
+
     requete = """
         SELECT
             p.id,
@@ -487,23 +771,38 @@ def lister_prospects(
     """
     parametres: tuple[Any, ...] = ()
     if statut_filtre and statut_filtre in STATUTS_VALIDES:
-        requete += " WHERE p.statut = ?"
+        requete += f" WHERE p.statut = {marqueur}"
         parametres = (statut_filtre,)
 
     requete += " ORDER BY p.id ASC;"
 
     with get_connection(db_path) as conn:
-        lignes = conn.execute(requete, parametres).fetchall()
-        return [dict(ligne) for ligne in lignes]
+        if est_pg:
+            with conn.cursor() as cur:
+                cur.execute(requete, parametres)
+                return [dict(r) for r in cur.fetchall()]
+        return [dict(r) for r in conn.execute(requete, parametres).fetchall()]
 
 
 def obtenir_prospect(
-    prospect_id: int, db_path: Path | str = DEFAULT_DB_PATH
+    prospect_id: int, db_path: Path | str | None = None
 ) -> dict[str, Any] | None:
     """Retourne les informations complètes d'un prospect par son ID."""
     init_db(db_path)
     with get_connection(db_path) as conn:
-        ligne = conn.execute(
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, nom, poste, entreprise, secteur, email, actualite_source, url_source, statut
+                    FROM prospects
+                    WHERE id = %s;
+                    """,
+                    (int(prospect_id),),
+                )
+                ligne = cur.fetchone()
+                return dict(ligne) if ligne else None
+        ligne_sq = conn.execute(
             """
             SELECT id, nom, poste, entreprise, secteur, email, actualite_source, url_source, statut
             FROM prospects
@@ -511,11 +810,11 @@ def obtenir_prospect(
             """,
             (int(prospect_id),),
         ).fetchone()
-        return dict(ligne) if ligne else None
+        return dict(ligne_sq) if ligne_sq else None
 
 
 # ============================================================================
-# CONTRÔLE HUMAIN, ÉDITION DE BROUILLON ET JOURNALISATION SQLITE
+# CONTRÔLE HUMAIN, ÉDITION DE BROUILLON ET JOURNALISATION
 # ============================================================================
 
 
@@ -525,7 +824,7 @@ def enregistrer_generation(
     brouillon_genere: str,
     sources_citees: str,
     decision_humaine: str = "EN_ATTENTE_CONTROLE",
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
 ) -> int:
     """
     Enregistre un nouveau brouillon dans `journal_generations` et place
@@ -533,7 +832,34 @@ def enregistrer_generation(
     """
     init_db(db_path)
     horodatage = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    oid = int(offre_id) if offre_id is not None else None
+
     with get_connection(db_path) as conn:
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO journal_generations
+                        (prospect_id, offre_id, brouillon_genere, sources_citees, decision_humaine, date_creation)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (
+                        int(prospect_id),
+                        oid,
+                        brouillon_genere.strip(),
+                        sources_citees.strip(),
+                        decision_humaine,
+                        horodatage,
+                    ),
+                )
+                gen_id = int(cur.fetchone()["id"])
+                cur.execute(
+                    "UPDATE prospects SET statut = 'EN_ATTENTE_CONTROLE' WHERE id = %s;",
+                    (int(prospect_id),),
+                )
+                return gen_id
+
         curseur = conn.execute(
             """
             INSERT INTO journal_generations
@@ -542,7 +868,7 @@ def enregistrer_generation(
             """,
             (
                 int(prospect_id),
-                int(offre_id) if offre_id is not None else None,
+                oid,
                 brouillon_genere.strip(),
                 sources_citees.strip(),
                 decision_humaine,
@@ -561,7 +887,7 @@ def mettre_a_jour_statut_et_brouillon(
     nouveau_statut: str,
     brouillon_edite: str | None = None,
     decision_humaine: str | None = None,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | None = None,
 ) -> bool:
     """
     Met à jour le statut du prospect ainsi que le texte et la décision humaine
@@ -574,6 +900,41 @@ def mettre_a_jour_statut_et_brouillon(
     decision_finale = decision_humaine or nouveau_statut
 
     with get_connection(db_path) as conn:
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE prospects SET statut = %s WHERE id = %s;",
+                    (nouveau_statut, int(prospect_id)),
+                )
+                if cur.rowcount == 0:
+                    return False
+                cur.execute(
+                    """
+                    SELECT id, brouillon_genere
+                    FROM journal_generations
+                    WHERE prospect_id = %s
+                    ORDER BY id DESC
+                    LIMIT 1;
+                    """,
+                    (int(prospect_id),),
+                )
+                derniere_gen = cur.fetchone()
+                if derniere_gen:
+                    texte_final = (
+                        brouillon_edite.strip()
+                        if brouillon_edite is not None
+                        else derniere_gen["brouillon_genere"]
+                    )
+                    cur.execute(
+                        """
+                        UPDATE journal_generations
+                        SET brouillon_genere = %s, decision_humaine = %s
+                        WHERE id = %s;
+                        """,
+                        (texte_final, decision_finale, derniere_gen["id"]),
+                    )
+                return True
+
         curseur = conn.execute(
             "UPDATE prospects SET statut = ? WHERE id = ?;",
             (nouveau_statut, int(prospect_id)),
@@ -581,7 +942,7 @@ def mettre_a_jour_statut_et_brouillon(
         if curseur.rowcount == 0:
             return False
 
-        derniere_gen = conn.execute(
+        derniere_gen_sq = conn.execute(
             """
             SELECT id, brouillon_genere
             FROM journal_generations
@@ -592,11 +953,11 @@ def mettre_a_jour_statut_et_brouillon(
             (int(prospect_id),),
         ).fetchone()
 
-        if derniere_gen:
+        if derniere_gen_sq:
             texte_final = (
                 brouillon_edite.strip()
                 if brouillon_edite is not None
-                else derniere_gen["brouillon_genere"]
+                else derniere_gen_sq["brouillon_genere"]
             )
             conn.execute(
                 """
@@ -604,7 +965,7 @@ def mettre_a_jour_statut_et_brouillon(
                 SET brouillon_genere = ?, decision_humaine = ?
                 WHERE id = ?;
                 """,
-                (texte_final, decision_finale, derniere_gen["id"]),
+                (texte_final, decision_finale, derniere_gen_sq["id"]),
             )
         return True
 
@@ -614,30 +975,41 @@ def mettre_a_jour_statut_et_brouillon(
 # ============================================================================
 
 
-def exporter_crm_json(db_path: Path | str = DEFAULT_DB_PATH) -> str:
-    """Exporte l'intégralité du CRM local et de ses journaux au format JSON structuré."""
+def exporter_crm_json(db_path: Path | str | None = None) -> str:
+    """Exporte l'intégralité du CRM et de ses journaux au format JSON structuré."""
     init_db(db_path)
     with get_connection(db_path) as conn:
-        prospects = [
-            dict(r)
-            for r in conn.execute("SELECT * FROM prospects ORDER BY id ASC;").fetchall()
-        ]
-        generations = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM journal_generations ORDER BY id ASC;"
-            ).fetchall()
-        ]
-        offres = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM base_connaissances ORDER BY id ASC;"
-            ).fetchall()
-        ]
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM prospects ORDER BY id ASC;")
+                prospects = [dict(r) for r in cur.fetchall()]
+                cur.execute("SELECT * FROM journal_generations ORDER BY id ASC;")
+                generations = [dict(r) for r in cur.fetchall()]
+                cur.execute("SELECT * FROM base_connaissances ORDER BY id ASC;")
+                offres = [dict(r) for r in cur.fetchall()]
+        else:
+            prospects = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM prospects ORDER BY id ASC;").fetchall()
+            ]
+            generations = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM journal_generations ORDER BY id ASC;"
+                ).fetchall()
+            ]
+            offres = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM base_connaissances ORDER BY id ASC;"
+                ).fetchall()
+            ]
 
+    infos_bdd = infos_moteur_bdd(db_path)
     charge_utile = {
         "date_export": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        "finalite": "Portabilité des données B2B et auditabilité locale (RGPD Art. 20)",
+        "moteur_stockage": f"{infos_bdd['moteur']} ({infos_bdd['region']})",
+        "finalite": "Portabilité des données B2B et auditabilité (RGPD Art. 20)",
         "nb_prospects": len(prospects),
         "prospects": prospects,
         "journal_generations": generations,
@@ -646,7 +1018,7 @@ def exporter_crm_json(db_path: Path | str = DEFAULT_DB_PATH) -> str:
     return json.dumps(charge_utile, ensure_ascii=False, indent=2)
 
 
-def exporter_crm_csv(db_path: Path | str = DEFAULT_DB_PATH) -> str:
+def exporter_crm_csv(db_path: Path | str | None = None) -> str:
     """Exporte la vue consolidée des prospects et décisions humaines au format CSV."""
     lignes = lister_prospects(db_path=db_path)
     tampon = io.StringIO()
@@ -672,30 +1044,38 @@ def exporter_crm_csv(db_path: Path | str = DEFAULT_DB_PATH) -> str:
     return tampon.getvalue()
 
 
-def purger_prospect(prospect_id: int, db_path: Path | str = DEFAULT_DB_PATH) -> bool:
+def purger_prospect(prospect_id: int, db_path: Path | str | None = None) -> bool:
     """
     Droit à l'effacement (RGPD Art. 17) : supprime définitivement un contact
     ainsi que tous ses brouillons associés grâce à `ON DELETE CASCADE`.
     """
     init_db(db_path)
     with get_connection(db_path) as conn:
-        curseur = conn.execute(
-            "DELETE FROM prospects WHERE id = ?;",
-            (int(prospect_id),),
-        )
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM prospects WHERE id = %s;", (int(prospect_id),))
+                return cur.rowcount > 0
+        curseur = conn.execute("DELETE FROM prospects WHERE id = ?;", (int(prospect_id),))
         return curseur.rowcount > 0
 
 
-def purger_tous_prospects(db_path: Path | str = DEFAULT_DB_PATH) -> int:
+def purger_tous_prospects(db_path: Path | str | None = None) -> int:
     """
     Purge globale de la base CRM (`prospects` et `journal_generations` en cascade),
     tout en conservant le catalogue interne `base_connaissances` de la PME.
     """
     init_db(db_path)
     with get_connection(db_path) as conn:
-        nb_avant = conn.execute("SELECT COUNT(*) FROM prospects;").fetchone()[0]
+        if _utiliser_postgres(db_path):
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS n FROM prospects;")
+                nb_avant = int(cur.fetchone()["n"])
+                cur.execute("TRUNCATE TABLE prospects RESTART IDENTITY CASCADE;")
+                return nb_avant
+
+        nb_avant_sq = conn.execute("SELECT COUNT(*) FROM prospects;").fetchone()[0]
         conn.execute("DELETE FROM prospects;")
         conn.execute(
             "DELETE FROM sqlite_sequence WHERE name IN ('prospects', 'journal_generations');"
         )
-        return int(nb_avant)
+        return int(nb_avant_sq)
